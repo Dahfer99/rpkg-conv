@@ -1,8 +1,9 @@
 //! Arch Linux `.pkg.tar.zst` format support.
 //!
+//! - [`reader`]: read the `.pkg.tar.*` container and parse `.PKGINFO`.
+//! - [`translate`]: normalize Arch metadata into the shared [`crate::ir::PackageIR`].
 //! - [`writer`]: build an Arch package from the IR + rootfs via nFPM.
-//!
-//! An Arch package reader (`.PKGINFO` + payload extraction) will be added here
-//! for the Arch -> deb milestone.
 
+pub mod reader;
+pub mod translate;
 pub mod writer;

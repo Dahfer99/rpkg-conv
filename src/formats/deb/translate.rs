@@ -10,10 +10,11 @@
 //! - reporting of unmapped names, dropped weak dependencies, and `~` versions
 #![allow(dead_code)] // Wired into the conversion pipeline in upcoming steps.
 
+pub use crate::dependency::{DependencyMap, TranslateOptions};
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Context, Result, bail};
-use serde::Deserialize;
 
 use crate::formats::deb::control::{DebControl, DebScripts};
 use crate::ir::{
@@ -27,105 +28,6 @@ pub const DEFAULT_PROFILE: &str = "debian-bookworm";
 /// Default target distro used by the built-in dependency map.
 pub const DEFAULT_TARGET: &str = "archlinux";
 
-/// Options controlling dependency translation.
-#[derive(Debug, Clone, Default)]
-pub struct TranslateOptions {
-    /// When true, unmapped hard dependencies are kept unchanged and only
-    /// reported as warnings. Default: false (fail on unmapped hard deps).
-    pub allow_unmapped: bool,
-}
-
-/// Dependency map after selecting one source profile and one target.
-///
-/// Data flow: source package name -> canonical capability -> target package.
-#[derive(Debug, Clone)]
-pub struct DependencyMap {
-    source_profile: String,
-    target_profile: String,
-    source_to_canonical: BTreeMap<String, String>,
-    canonical_to_target: BTreeMap<String, String>,
-}
-
-/// Raw JSON layout of `dependency-map.json`.
-#[derive(Debug, Deserialize)]
-struct DependencyMapFile {
-    /// Release-keyed profiles: profile name -> (source package -> canonical capability).
-    profiles: BTreeMap<String, BTreeMap<String, String>>,
-    /// Target distros: target name -> (canonical capability -> target package).
-    targets: BTreeMap<String, BTreeMap<String, String>>,
-}
-
-impl DependencyMap {
-    /// Loads the dependency map bundled with the binary.
-    pub fn builtin(source_profile: &str, target_profile: &str) -> Result<Self> {
-        Self::from_json(
-            include_str!("../../../dependency-map.json"),
-            source_profile,
-            target_profile,
-        )
-    }
-
-    /// Parses a dependency map JSON string and selects the given profiles.
-    pub fn from_json(json: &str, source_profile: &str, target_profile: &str) -> Result<Self> {
-        let file: DependencyMapFile =
-            serde_json::from_str(json).context("failed to parse dependency map JSON")?;
-
-        let source_to_canonical =
-            file.profiles
-                .get(source_profile)
-                .cloned()
-                .with_context(|| {
-                    let available: Vec<&str> = file.profiles.keys().map(String::as_str).collect();
-                    format!(
-                        "dependency map has no source profile {source_profile:?} (available: {})",
-                        available.join(", ")
-                    )
-                })?;
-
-        let canonical_to_target = file.targets.get(target_profile).cloned().with_context(|| {
-            let available: Vec<&str> = file.targets.keys().map(String::as_str).collect();
-            format!(
-                "dependency map has no target {target_profile:?} (available: {})",
-                available.join(", ")
-            )
-        })?;
-
-        // Catch incomplete maps early rather than failing mid-conversion.
-        for (source_name, canonical) in &source_to_canonical {
-            if !canonical_to_target.contains_key(canonical) {
-                bail!(
-                    "dependency map profile {source_profile:?} maps {source_name:?} to canonical \
-                     capability {canonical:?}, but target {target_profile:?} has no mapping for it"
-                );
-            }
-        }
-
-        Ok(Self {
-            source_profile: source_profile.to_string(),
-            target_profile: target_profile.to_string(),
-            source_to_canonical,
-            canonical_to_target,
-        })
-    }
-
-    /// Resolves a source package name through canonical capability to the
-    /// target package name. Returns `None` when the name is unknown.
-    pub fn resolve(&self, source_name: &str) -> Option<&str> {
-        let capability = self.source_to_canonical.get(source_name)?;
-        self.canonical_to_target.get(capability).map(String::as_str)
-    }
-
-    /// Source profile name selected for this map.
-    pub fn source_profile(&self) -> &str {
-        &self.source_profile
-    }
-
-    /// Target name selected for this map.
-    pub fn target_profile(&self) -> &str {
-        &self.target_profile
-    }
-}
-
 /// Translates Debian control metadata + payload manifest into a [`PackageIR`].
 pub fn translate_deb(
     control: &DebControl,
@@ -135,7 +37,7 @@ pub fn translate_deb(
 ) -> Result<PackageIR> {
     // Deduplicated report collections (BTree* keeps output deterministic).
     let mut warnings: BTreeSet<String> = BTreeSet::new();
-    let mut dropped: Vec<String> = Vec::new();
+    let dropped: Vec<String> = Vec::new();
     let mut mapped: BTreeMap<String, String> = BTreeMap::new();
     let mut unmapped_hard: BTreeSet<String> = BTreeSet::new();
 
@@ -268,21 +170,6 @@ pub fn translate_deb(
             names.join(", "),
             map.source_profile()
         );
-    }
-
-    // Weak dependencies stay in the IR, but the Arch writer cannot express
-    // them, so list them as dropped for this target.
-    if !relations.recommends.is_empty() {
-        dropped.push(format!(
-            "Recommends: {} (not emitted for Arch target)",
-            join_raw_groups(&relations.recommends)
-        ));
-    }
-    if !relations.suggests.is_empty() {
-        dropped.push(format!(
-            "Suggests: {} (not emitted for Arch target)",
-            join_raw_groups(&relations.suggests)
-        ));
     }
 
     let report = ConversionReport {
@@ -624,15 +511,6 @@ fn translate_relation_field(
     }
 
     Ok(groups)
-}
-
-/// Reconstructs a comma-separated list from raw group strings for reports.
-fn join_raw_groups(groups: &[DependencyGroup]) -> String {
-    groups
-        .iter()
-        .map(|group| group.raw.as_str())
-        .collect::<Vec<_>>()
-        .join(", ")
 }
 
 /// Shell interpreter used by a Debian maintainer script.
@@ -1289,13 +1167,10 @@ mod tests {
         assert_eq!(ir.relations.conflicts[0].alternatives[0].name, "old-hello");
         assert_eq!(ir.relations.replaces[0].alternatives[0].name, "old-hello");
 
-        assert!(
-            ir.report
-                .dropped
-                .iter()
-                .any(|d| d.starts_with("Recommends:"))
-        );
-        assert!(ir.report.dropped.iter().any(|d| d.starts_with("Suggests:")));
+        // Translation keeps weak deps in the IR; target writers decide whether
+        // they can emit them.
+        assert!(ir.relations.recommends.len() == 2);
+        assert!(ir.relations.suggests.len() == 1);
         assert!(
             ir.report
                 .warnings

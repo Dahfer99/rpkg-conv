@@ -18,6 +18,43 @@
       "libsdl2-2.0-0": "sdl2",
       "liblzma5": "lzma",
       "libdbus-1-3": "dbus"
+    },
+    "archlinux": {
+      "glibc": "c-library",
+      "gcc-libs": "cxx-runtime",
+      "zlib": "zlib",
+      "openssl": "ssl",
+      "gtk3": "gtk3",
+      "gtk4": "gtk4",
+      "glib2": "glib2",
+      "libx11": "x11",
+      "wayland": "wayland-client",
+      "freetype2": "freetype",
+      "fontconfig": "fontconfig",
+      "cairo": "cairo",
+      "pango": "pango",
+      "sdl2": "sdl2",
+      "xz": "lzma",
+      "dbus": "dbus"
+    },
+    "fedora-40": {
+      "glibc": "c-library",
+      "libstdc++": "cxx-runtime",
+      "zlib": "zlib",
+      "zlib-ng-compat": "zlib",
+      "openssl-libs": "ssl",
+      "gtk3": "gtk3",
+      "gtk4": "gtk4",
+      "glib2": "glib2",
+      "libX11": "x11",
+      "libwayland-client": "wayland-client",
+      "freetype": "freetype",
+      "fontconfig": "fontconfig",
+      "cairo": "cairo",
+      "pango": "pango",
+      "SDL2": "sdl2",
+      "xz-libs": "lzma",
+      "dbus-libs": "dbus"
     }
   },
   "targets": {
@@ -38,6 +75,42 @@
       "sdl2": "sdl2",
       "lzma": "xz",
       "dbus": "dbus"
+    },
+    "debian-bookworm": {
+      "c-library": "libc6",
+      "cxx-runtime": "libstdc++6",
+      "zlib": "zlib1g",
+      "ssl": "libssl3",
+      "gtk3": "libgtk-3-0",
+      "gtk4": "libgtk-4-1",
+      "glib2": "libglib2.0-0",
+      "x11": "libx11-6",
+      "wayland-client": "libwayland-client0",
+      "freetype": "libfreetype6",
+      "fontconfig": "libfontconfig1",
+      "cairo": "libcairo2",
+      "pango": "libpango-1.0-0",
+      "sdl2": "libsdl2-2.0-0",
+      "lzma": "liblzma5",
+      "dbus": "libdbus-1-3"
+    },
+    "fedora-40": {
+      "c-library": "glibc",
+      "cxx-runtime": "libstdc++",
+      "zlib": "zlib-ng-compat",
+      "ssl": "openssl-libs",
+      "gtk3": "gtk3",
+      "gtk4": "gtk4",
+      "glib2": "glib2",
+      "x11": "libX11",
+      "wayland-client": "libwayland-client",
+      "freetype": "freetype",
+      "fontconfig": "fontconfig",
+      "cairo": "cairo",
+      "pango": "pango",
+      "sdl2": "SDL2",
+      "lzma": "xz-libs",
+      "dbus": "dbus-libs"
     }
   }
 }

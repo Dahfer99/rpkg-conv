@@ -1,5 +1,9 @@
-//! Safe unpacking of a `.deb` payload tarball (`data.tar.*`) into a rootfs
-//! directory, plus the file manifest used later by the IR.
+//! Safe unpacking of package payload archives into a rootfs directory, plus
+//! the file manifest used later by the IR.
+//!
+//! `.deb` `data.tar.*` payloads, Arch package payloads (after skipping Arch
+//! metadata entries such as `.PKGINFO`), and RPM payloads (uncompressed cpio
+//! from `rpm2cpio`) use this code.
 //!
 //! Safety rules implemented here (a package archive is untrusted input):
 //! - reject absolute paths and any `..` path component;
@@ -10,6 +14,7 @@
 #![allow(dead_code)] // Wired into the conversion pipeline in upcoming steps.
 
 use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, FileTimes, OpenOptions};
 use std::io::{self, ErrorKind};
 use std::os::unix::fs::{PermissionsExt, symlink};
@@ -92,12 +97,337 @@ struct DeferredDir {
     mtime: u64,
 }
 
-/// Unpacks an uncompressed `data.tar` into `rootfs` and returns its manifest.
+/// Top-level Arch package metadata entries that are not part of the payload.
+const ARCH_METADATA_PATHS: &[&str] =
+    &[".PKGINFO", ".MTREE", ".BUILDINFO", ".INSTALL", ".CHANGELOG"];
+
+/// Unpacks an uncompressed `.deb` `data.tar` into `rootfs` and returns its
+/// manifest.
 ///
 /// `rootfs` must be empty (or not exist yet); it is created if needed.
 /// Owner/group ids are recorded in the manifest but not applied to the files
 /// on disk (changing ownership requires privileges).
 pub fn unpack_data_tar(data_tar: &[u8], rootfs: &Path) -> Result<Vec<ManifestEntry>> {
+    unpack_tar_filtered(data_tar, rootfs, &[])
+}
+
+/// Unpacks an uncompressed Arch package tar into `rootfs`, skipping Arch
+/// package metadata entries (`.PKGINFO`, `.MTREE`, `.BUILDINFO`, `.INSTALL`,
+/// `.CHANGELOG`). The `.INSTALL` entry is already rejected by the Arch reader;
+/// skipping it here keeps this function safe on its own.
+pub fn unpack_arch_payload(payload_tar: &[u8], rootfs: &Path) -> Result<Vec<ManifestEntry>> {
+    unpack_tar_filtered(payload_tar, rootfs, ARCH_METADATA_PATHS)
+}
+
+/// One parsed entry from an RPM payload (newc/crc cpio archive).
+struct CpioEntry {
+    path: String,
+    mode: u32,
+    uid: u32,
+    gid: u32,
+    nlink: u32,
+    mtime: u64,
+    filesize: u64,
+    devmajor: u32,
+    devminor: u32,
+    ino: u32,
+    data: Vec<u8>,
+}
+
+/// Unpacks an uncompressed RPM payload cpio archive into `rootfs` and returns
+/// its manifest.
+///
+/// `rpm2cpio` (or the `rpm` crate later) is responsible for decompressing the
+/// RPM payload; this function only accepts `newc`/`crc` cpio bytes. It applies
+/// the same path/symlink/hardlink safety checks as the tar unpacker.
+pub fn unpack_rpm_cpio(cpio_bytes: &[u8], rootfs: &Path) -> Result<Vec<ManifestEntry>> {
+    let entries = parse_cpio_entries(cpio_bytes)?;
+    prepare_empty_rootfs(rootfs)?;
+
+    // CPIO hard links share (devmajor, devminor, ino) and nlink > 1. The data
+    // may be stored in only one entry (usually the last), so treat the first
+    // entry in archive order as the canonical regular file and write the data
+    // there. That keeps the manifest ordered so a hard link never precedes its
+    // target, which keeps downstream tar writers safe too.
+    let mut groups: BTreeMap<(u32, u32, u32), Vec<usize>> = BTreeMap::new();
+    for (index, entry) in entries.iter().enumerate() {
+        let file_type = entry.mode & 0o170000;
+        if file_type == 0o100000 && entry.nlink > 1 {
+            groups
+                .entry((entry.devmajor, entry.devminor, entry.ino))
+                .or_default()
+                .push(index);
+        }
+    }
+
+    // For a canonical regular file, remember which entry carries its data.
+    let mut canonical_data_source: Vec<Option<usize>> = vec![None; entries.len()];
+    // For non-canonical hard links, remember the path of the canonical file.
+    let mut hardlink_target: Vec<Option<String>> = vec![None; entries.len()];
+    for indices in groups.values() {
+        if indices.len() <= 1 {
+            continue;
+        }
+        let canonical_index = indices[0];
+        let data_index = indices
+            .iter()
+            .copied()
+            .find(|&index| !entries[index].data.is_empty())
+            .unwrap_or(canonical_index);
+        canonical_data_source[canonical_index] = Some(data_index);
+        let canonical_path = entries[canonical_index].path.clone();
+        for &index in &indices[1..] {
+            hardlink_target[index] = Some(canonical_path.clone());
+        }
+    }
+
+    let mut manifest = Vec::new();
+    let mut deferred_dirs: Vec<DeferredDir> = Vec::new();
+    let mut seen_dirs: BTreeSet<String> = BTreeSet::new();
+
+    for (index, entry) in entries.iter().enumerate() {
+        let rel_path = Path::new(&entry.path);
+        let mode = entry.mode & 0o7777;
+        let file_type = entry.mode & 0o170000;
+        let mut meta = EntryMeta {
+            mode,
+            uid: entry.uid,
+            gid: entry.gid,
+            mtime: entry.mtime,
+            size: entry.filesize,
+            owner: None,
+            group: None,
+        };
+
+        if let Some(target_path) = &hardlink_target[index] {
+            // A hard link to the earlier canonical regular file.
+            let abs_target = rootfs.join(target_path);
+            let abs_path = rootfs.join(rel_path);
+            ensure_parent_dirs(rootfs, rel_path)?;
+            fs::hard_link(&abs_target, &abs_path).with_context(|| {
+                format!(
+                    "failed to create hard link `{}` -> `{}`",
+                    entry.path, target_path
+                )
+            })?;
+            manifest.push(make_manifest_entry(
+                entry.path.clone(),
+                EntryKind::Hardlink,
+                &meta,
+                Some(target_path.clone()),
+            ));
+            continue;
+        }
+
+        match file_type {
+            0o100000 => {
+                // Regular file (possibly the canonical target of hard links).
+                let data = match canonical_data_source[index] {
+                    Some(source_index) => entries[source_index].data.as_slice(),
+                    None => entry.data.as_slice(),
+                };
+                meta.size = data.len() as u64;
+
+                ensure_parent_dirs(rootfs, rel_path)?;
+                let abs_path = rootfs.join(rel_path);
+                let mut file = OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&abs_path)
+                    .with_context(|| format!("failed to create file `{}`", entry.path))?;
+                let mut reader = data;
+                io::copy(&mut reader, &mut file)
+                    .with_context(|| format!("failed to write contents of `{}`", entry.path))?;
+                file.set_times(FileTimes::new().set_modified(unix_time(meta.mtime)))
+                    .with_context(|| format!("failed to set mtime of `{}`", entry.path))?;
+                fs::set_permissions(&abs_path, fs::Permissions::from_mode(meta.mode))
+                    .with_context(|| format!("failed to set permissions of `{}`", entry.path))?;
+                manifest.push(make_manifest_entry(
+                    entry.path.clone(),
+                    EntryKind::File,
+                    &meta,
+                    None,
+                ));
+            }
+            0o040000 => {
+                // Directory.
+                create_dir_entry(rootfs, rel_path)?;
+                if seen_dirs.insert(entry.path.clone()) {
+                    deferred_dirs.push(DeferredDir {
+                        abs_path: rootfs.join(rel_path),
+                        mode: meta.mode,
+                        mtime: meta.mtime,
+                    });
+                }
+                manifest.push(make_manifest_entry(
+                    entry.path.clone(),
+                    EntryKind::Directory,
+                    &meta,
+                    None,
+                ));
+            }
+            0o120000 => {
+                // Symbolic link: its data is the target string.
+                let target = std::str::from_utf8(&entry.data)
+                    .with_context(|| format!("symlink `{}` has a non-UTF-8 target", entry.path))?;
+                if target.is_empty() {
+                    bail!("symlink `{}` has an empty target", entry.path);
+                }
+                validate_symlink_target(rel_path, Path::new(target))
+                    .with_context(|| format!("unsafe symlink `{}` -> `{target}`", entry.path))?;
+                ensure_parent_dirs(rootfs, rel_path)?;
+                symlink(target, rootfs.join(rel_path))
+                    .with_context(|| format!("failed to create symlink `{}`", entry.path))?;
+                manifest.push(make_manifest_entry(
+                    entry.path.clone(),
+                    EntryKind::Symlink,
+                    &meta,
+                    Some(target.to_string()),
+                ));
+            }
+            _ => {
+                bail!(
+                    "unsupported cpio entry type {file_type:#o} for `{}`",
+                    entry.path
+                );
+            }
+        }
+    }
+
+    apply_deferred_dir_metadata(&mut deferred_dirs)?;
+    Ok(manifest)
+}
+
+/// Parses a `newc`/`crc` cpio archive into validated entries.
+fn parse_cpio_entries(bytes: &[u8]) -> Result<Vec<CpioEntry>> {
+    let mut entries = Vec::new();
+    let mut seen_paths: BTreeSet<String> = BTreeSet::new();
+    let mut offset = 0usize;
+    let mut found_trailer = false;
+
+    while offset < bytes.len() {
+        if bytes.len() - offset < 110 {
+            bail!("truncated cpio header at offset {offset}");
+        }
+        let header = &bytes[offset..offset + 110];
+        let magic = &header[..6];
+        if magic != b"070701" && magic != b"070702" {
+            bail!(
+                "unsupported cpio archive magic {:?} at offset {offset} (expected newc/crc)",
+                String::from_utf8_lossy(magic)
+            );
+        }
+
+        let ino = cpio_hex_field(header, 0)?;
+        let mode = cpio_hex_field(header, 1)?;
+        let uid = cpio_hex_field(header, 2)?;
+        let gid = cpio_hex_field(header, 3)?;
+        let nlink = cpio_hex_field(header, 4)?;
+        let mtime = cpio_hex_field(header, 5)?;
+        let filesize = cpio_hex_field(header, 6)?;
+        let devmajor = cpio_hex_field(header, 7)?;
+        let devminor = cpio_hex_field(header, 8)?;
+        let _rdevmajor = cpio_hex_field(header, 9)?;
+        let _rdevminor = cpio_hex_field(header, 10)?;
+        let namesize = cpio_hex_field(header, 11)?;
+        let _check = cpio_hex_field(header, 12)?;
+
+        let name_start = offset + 110;
+        let namesize = usize::try_from(namesize).context("cpio name size is too large")?;
+        let name_end = name_start
+            .checked_add(namesize)
+            .context("cpio name size overflow")?;
+        if name_end > bytes.len() {
+            bail!("truncated cpio filename at offset {offset}");
+        }
+        let raw_name = &bytes[name_start..name_end];
+        let name_bytes = raw_name
+            .strip_suffix(&[0])
+            .context("cpio filename is not NUL-terminated")?;
+        if name_bytes.contains(&0) {
+            bail!("cpio filename contains an embedded NUL");
+        }
+        let name = std::str::from_utf8(name_bytes).context("cpio filename is not valid UTF-8")?;
+
+        if name == "TRAILER!!!" {
+            found_trailer = true;
+            break;
+        }
+
+        let data_start = align_cpio4(name_end)?;
+        let filesize = usize::try_from(filesize).context("cpio file size is too large")?;
+        let data_end = data_start
+            .checked_add(filesize)
+            .context("cpio file size overflow")?;
+        if data_end > bytes.len() {
+            bail!("truncated cpio file data for `{name}`");
+        }
+        let next_offset = align_cpio4(data_end)?;
+        if next_offset > bytes.len() {
+            bail!("truncated cpio padding after `{name}`");
+        }
+
+        let raw_path = Path::new(name);
+        let rel_path = sanitize_relative_path(raw_path)
+            .with_context(|| format!("unsafe path {raw_path:?} in cpio archive"))?;
+        let file_type = mode & 0o170000;
+        if rel_path.as_os_str().is_empty() {
+            if file_type == 0o040000 {
+                // Some cpio writers emit an entry for `.` itself.
+                offset = next_offset;
+                continue;
+            }
+            bail!("cpio archive contains a non-directory entry with an empty path");
+        }
+        let path = path_to_utf8(&rel_path)?;
+        if !seen_paths.insert(path.clone()) {
+            bail!("cpio archive contains duplicate entry `{path}`");
+        }
+
+        entries.push(CpioEntry {
+            path,
+            mode,
+            uid,
+            gid,
+            nlink,
+            mtime: u64::from(mtime),
+            filesize: filesize as u64,
+            devmajor,
+            devminor,
+            ino,
+            data: bytes[data_start..data_end].to_vec(),
+        });
+        offset = next_offset;
+    }
+
+    if !found_trailer {
+        bail!("cpio archive has no TRAILER!!! entry");
+    }
+    Ok(entries)
+}
+
+/// Parses one 8-hex-digit field from a cpio newc header.
+fn cpio_hex_field(header: &[u8], index: usize) -> Result<u32> {
+    let start = 6 + index * 8;
+    let end = start + 8;
+    let text = std::str::from_utf8(&header[start..end]).context("cpio header is not ASCII")?;
+    u32::from_str_radix(text, 16)
+        .with_context(|| format!("invalid hex field {text:?} in cpio header"))
+}
+
+/// Rounds a byte offset up to the next 4-byte boundary.
+fn align_cpio4(offset: usize) -> Result<usize> {
+    let padding = (4 - (offset % 4)) % 4;
+    offset.checked_add(padding).context("cpio offset overflow")
+}
+
+/// Shared safe tar unpacker with an optional list of exact top-level paths to
+/// skip (normalized relative paths such as `.PKGINFO`).
+fn unpack_tar_filtered(
+    data_tar: &[u8],
+    rootfs: &Path,
+    skip_top_level: &[&str],
+) -> Result<Vec<ManifestEntry>> {
     prepare_empty_rootfs(rootfs)?;
 
     let mut archive = tar::Archive::new(data_tar);
@@ -166,6 +496,9 @@ pub fn unpack_data_tar(data_tar: &[u8], rootfs: &Path) -> Result<Vec<ManifestEnt
         };
 
         let rel_str = path_to_utf8(&rel_path)?;
+        if skip_top_level.iter().any(|skip| *skip == rel_str) {
+            continue;
+        }
         let abs_path = rootfs.join(&rel_path);
 
         if entry_type.is_file() {
@@ -746,6 +1079,52 @@ mod tests {
     }
 
     #[test]
+    fn arch_payload_skips_top_level_metadata_entries() {
+        let mut builder = tar::Builder::new(Vec::new());
+        append_raw(
+            &mut builder,
+            ".PKGINFO",
+            tar::EntryType::Regular,
+            0o644,
+            b"pkgname = hello\n",
+            None,
+        );
+        append_raw(
+            &mut builder,
+            ".MTREE",
+            tar::EntryType::Regular,
+            0o644,
+            b"mtree",
+            None,
+        );
+        append_raw(
+            &mut builder,
+            "usr/bin/hello",
+            tar::EntryType::Regular,
+            0o755,
+            b"hello\n",
+            None,
+        );
+        append_raw(
+            &mut builder,
+            "usr/share/.PKGINFO",
+            tar::EntryType::Regular,
+            0o644,
+            b"nested payload file",
+            None,
+        );
+        let tar_bytes = finish(builder);
+
+        let tmp = tempfile::tempdir().unwrap();
+        let manifest = unpack_arch_payload(&tar_bytes, tmp.path()).unwrap();
+        let paths: Vec<&str> = manifest.iter().map(|entry| entry.path.as_str()).collect();
+        assert_eq!(paths, vec!["usr/bin/hello", "usr/share/.PKGINFO"]);
+        assert!(!tmp.path().join(".PKGINFO").exists());
+        assert!(!tmp.path().join(".MTREE").exists());
+        assert!(tmp.path().join("usr/share/.PKGINFO").exists());
+    }
+
+    #[test]
     fn rejects_parent_directory_in_entry_path() {
         let mut builder = tar::Builder::new(Vec::new());
         append_raw(
@@ -891,5 +1270,251 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("must be empty"), "{err}");
+    }
+
+    // ---- RPM cpio unpacker tests ----
+
+    /// Encodes one `newc` cpio entry with proper 4-byte padding.
+    #[allow(clippy::too_many_arguments)]
+    fn cpio_raw_entry(
+        ino: u32,
+        mode: u32,
+        nlink: u32,
+        mtime: u32,
+        devmajor: u32,
+        devminor: u32,
+        name: &str,
+        data: &[u8],
+    ) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(b"070701");
+        for value in [
+            ino,
+            mode,
+            0,
+            0,
+            nlink,
+            mtime,
+            data.len() as u32,
+            devmajor,
+            devminor,
+            0,
+            0,
+            (name.len() + 1) as u32,
+            0,
+        ] {
+            out.extend_from_slice(format!("{value:08x}").as_bytes());
+        }
+        out.extend_from_slice(name.as_bytes());
+        out.push(0);
+        while out.len() % 4 != 0 {
+            out.push(0);
+        }
+        out.extend_from_slice(data);
+        while out.len() % 4 != 0 {
+            out.push(0);
+        }
+        out
+    }
+
+    fn finish_cpio(mut archive: Vec<u8>) -> Vec<u8> {
+        archive.extend_from_slice(&cpio_raw_entry(0, 0, 1, 0, 0, 0, "TRAILER!!!", b""));
+        archive
+    }
+
+    #[test]
+    fn unpacks_cpio_files_dirs_symlinks_and_hardlinks() {
+        let mut archive = Vec::new();
+        archive.extend_from_slice(&cpio_raw_entry(
+            10,
+            0o040755,
+            2,
+            1_200_000_000,
+            0,
+            0,
+            "usr",
+            b"",
+        ));
+        archive.extend_from_slice(&cpio_raw_entry(
+            11,
+            0o040750,
+            2,
+            1_200_000_000,
+            0,
+            0,
+            "usr/bin",
+            b"",
+        ));
+        // Data for a hardlink group is stored in the last entry in cpio;
+        // the unpacker should keep the first path as the canonical file.
+        archive.extend_from_slice(&cpio_raw_entry(
+            12,
+            0o100755,
+            2,
+            1_200_000_000,
+            0,
+            0,
+            "usr/bin/tool",
+            b"",
+        ));
+        archive.extend_from_slice(&cpio_raw_entry(
+            12,
+            0o100755,
+            2,
+            1_200_000_000,
+            0,
+            0,
+            "usr/bin/tool-hard",
+            b"#!/bin/sh\necho tool\n",
+        ));
+        archive.extend_from_slice(&cpio_raw_entry(
+            13,
+            0o120777,
+            1,
+            1_200_000_000,
+            0,
+            0,
+            "usr/bin/link",
+            b"tool",
+        ));
+        archive.extend_from_slice(&cpio_raw_entry(
+            14,
+            0o100644,
+            1,
+            1_200_000_000,
+            0,
+            0,
+            "usr/share/config",
+            b"key=value\n",
+        ));
+        let archive = finish_cpio(archive);
+
+        let tmp = tempfile::tempdir().unwrap();
+        let manifest = unpack_rpm_cpio(&archive, tmp.path()).unwrap();
+
+        assert_eq!(manifest.len(), 6);
+        let tool = tmp.path().join("usr/bin/tool");
+        assert_eq!(fs::read(&tool).unwrap(), b"#!/bin/sh\necho tool\n");
+        assert_eq!(
+            fs::symlink_metadata(&tool).unwrap().permissions().mode() & 0o7777,
+            0o755
+        );
+        let hard = tmp.path().join("usr/bin/tool-hard");
+        assert_eq!(
+            fs::symlink_metadata(&tool).unwrap().ino(),
+            fs::symlink_metadata(&hard).unwrap().ino()
+        );
+        let link = tmp.path().join("usr/bin/link");
+        assert_eq!(fs::read_link(&link).unwrap(), Path::new("tool"));
+        assert_eq!(
+            fs::read(tmp.path().join("usr/share/config")).unwrap(),
+            b"key=value\n"
+        );
+        assert_eq!(
+            fs::symlink_metadata(tmp.path().join("usr/bin"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777,
+            0o750
+        );
+
+        let hard_entry = manifest
+            .iter()
+            .find(|entry| entry.path == "usr/bin/tool-hard")
+            .unwrap();
+        assert_eq!(hard_entry.kind, EntryKind::Hardlink);
+        assert_eq!(hard_entry.link_target.as_deref(), Some("usr/bin/tool"));
+        let symlink_entry = manifest
+            .iter()
+            .find(|entry| entry.path == "usr/bin/link")
+            .unwrap();
+        assert_eq!(symlink_entry.kind, EntryKind::Symlink);
+        assert_eq!(symlink_entry.link_target.as_deref(), Some("tool"));
+    }
+
+    #[test]
+    fn rejects_cpio_path_traversal_and_absolute_paths() {
+        for bad_name in ["../escape", "/etc/passwd"] {
+            let archive = finish_cpio(cpio_raw_entry(
+                1,
+                0o100644,
+                1,
+                0,
+                0,
+                0,
+                bad_name,
+                b"bad",
+            ));
+            let tmp = tempfile::tempdir().unwrap();
+            let err = format!("{:#}", unpack_rpm_cpio(&archive, tmp.path()).unwrap_err());
+            assert!(
+                err.contains("unsafe path") || err.contains("absolute path"),
+                "{bad_name}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_cpio_symlink_escape_and_unsupported_types() {
+        let archive = finish_cpio(cpio_raw_entry(
+            1,
+            0o120777,
+            1,
+            0,
+            0,
+            0,
+            "usr/link",
+            b"../../etc/passwd",
+        ));
+        let tmp = tempfile::tempdir().unwrap();
+        let err = format!("{:#}", unpack_rpm_cpio(&archive, tmp.path()).unwrap_err());
+        assert!(err.contains("escapes the package root"), "{err}");
+        assert!(!tmp.path().join("usr/link").exists());
+
+        // FIFO entry type is unsupported.
+        let archive = finish_cpio(cpio_raw_entry(
+            1,
+            0o010644,
+            1,
+            0,
+            0,
+            0,
+            "fifo",
+            b"",
+        ));
+        let tmp = tempfile::tempdir().unwrap();
+        let err = unpack_rpm_cpio(&archive, tmp.path())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("unsupported cpio entry type"), "{err}");
+    }
+
+    #[test]
+    fn rejects_cpio_without_trailer_or_with_duplicate_paths() {
+        let archive = cpio_raw_entry(1, 0o100644, 1, 0, 0, 0, "file", b"data");
+        let tmp = tempfile::tempdir().unwrap();
+        let err = unpack_rpm_cpio(&archive, tmp.path())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("TRAILER!!!"), "{err}");
+
+        let mut archive = cpio_raw_entry(1, 0o100644, 1, 0, 0, 0, "same", b"one");
+        archive.extend_from_slice(&cpio_raw_entry(
+            2,
+            0o100644,
+            1,
+            0,
+            0,
+            0,
+            "same",
+            b"two",
+        ));
+        let archive = finish_cpio(archive);
+        let tmp = tempfile::tempdir().unwrap();
+        let err = unpack_rpm_cpio(&archive, tmp.path())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("duplicate entry"), "{err}");
     }
 }

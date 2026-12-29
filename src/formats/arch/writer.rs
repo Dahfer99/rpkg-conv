@@ -180,7 +180,25 @@ fn build_config(
     let (scripts, archlinux) = write_lifecycle_scripts(&ir.scripts, work_dir)?;
 
     // Relationship arrays: Arch dependency strings cannot express alternatives.
-    let depends = format_relation_list(&ir.relations.depends, "Depends")?;
+    // Arch has no Pre-Depends concept; merge them into Depends.
+    let mut depends = Vec::new();
+    if !ir.relations.pre_depends.is_empty() {
+        let joined = ir
+            .relations
+            .pre_depends
+            .iter()
+            .map(|group| group.raw.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        notes.push(format!(
+            "Pre-Depends: {joined} (merged into Arch Depends; Arch has no separate Pre-Depends field)"
+        ));
+        depends.extend(format_relation_list(
+            &ir.relations.pre_depends,
+            "Pre-Depends",
+        )?);
+    }
+    depends.extend(format_relation_list(&ir.relations.depends, "Depends")?);
     let provides = format_relation_list(&ir.relations.provides, "Provides")?;
     let conflicts = format_relation_list(&ir.relations.conflicts, "Conflicts")?;
     let replaces = format_relation_list(&ir.relations.replaces, "Replaces")?;
@@ -190,6 +208,24 @@ fn build_config(
         notes.push(format!(
             "Breaks: {} (Arch target has no separate Breaks field; not emitted)",
             group.raw
+        ));
+    }
+
+    // Arch cannot express Recommends/Suggests; report them as dropped.
+    for (field_name, groups) in [
+        ("Recommends", &ir.relations.recommends),
+        ("Suggests", &ir.relations.suggests),
+    ] {
+        if groups.is_empty() {
+            continue;
+        }
+        let joined = groups
+            .iter()
+            .map(|group| group.raw.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        notes.push(format!(
+            "{field_name}: {joined} (Arch target cannot express weak dependencies; not emitted)"
         ));
     }
 

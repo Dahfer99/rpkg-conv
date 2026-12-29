@@ -1,17 +1,25 @@
 //! `pkgconv` — convert Linux packages between formats.
 //!
-//! Milestone 1 pipeline: `.deb` -> read container -> parse control metadata
-//! -> safe rootfs unpack -> translate to IR -> write Arch package with nFPM.
+//! Supported Milestone 3 pipelines (all six cross-format directions among
+//! `.deb`, Arch `.pkg.tar.*`, and scriptless `.rpm`):
+//! - read the source package metadata + safely unpack its payload into a rootfs
+//!   -> translate metadata into the shared IR through the dependency map ->
+//!   write the target package (native `.deb` writer, nFPM Arch/RPM writers).
 
+mod dependency;
 mod formats;
 mod ir;
 mod rootfs;
 
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 
+use crate::dependency::{
+    DependencyMap, PROFILE_ARCHLINUX, PROFILE_DEBIAN_BOOKWORM, PROFILE_FEDORA_40, TranslateOptions,
+};
 use crate::ir::PackageIR;
 
 /// Convert Linux packages between formats.
@@ -26,16 +34,17 @@ struct Cli {
 enum Command {
     /// Convert a package from one format to another
     Convert {
-        /// Input package file (e.g. app.deb)
+        /// Input package file (e.g. app.deb, app.pkg.tar.zst, or app.rpm)
         input: PathBuf,
 
-        /// Output package file (e.g. app.pkg.tar.zst)
+        /// Output package file (e.g. app.pkg.tar.zst, app.deb, or app.rpm)
         #[arg(short, long)]
         output: PathBuf,
 
-        /// Dependency-map source profile (distro release)
-        #[arg(long, default_value_t = formats::deb::translate::DEFAULT_PROFILE.to_string())]
-        profile: String,
+        /// Dependency-map source profile (default: debian-bookworm for .deb
+        /// input, archlinux for Arch input, fedora-40 for RPM input)
+        #[arg(long)]
+        profile: Option<String>,
 
         /// Keep unmapped hard dependencies unchanged instead of failing
         #[arg(long)]
@@ -49,6 +58,22 @@ enum Command {
         #[arg(long, value_name = "FILE")]
         map: Option<PathBuf>,
     },
+}
+
+/// Detected input package format (by container magic bytes).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InputFormat {
+    Deb,
+    Arch,
+    Rpm,
+}
+
+/// Detected output package format (by file name extension).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OutputFormat {
+    Deb,
+    Arch,
+    Rpm,
 }
 
 fn main() {
@@ -76,7 +101,7 @@ fn run(cli: Cli) -> Result<()> {
         } => convert(
             &input,
             &output,
-            &profile,
+            profile.as_deref(),
             allow_unmapped,
             dump_ir.as_deref(),
             map.as_deref(),
@@ -84,74 +109,208 @@ fn run(cli: Cli) -> Result<()> {
     }
 }
 
-/// Runs the full `.deb` -> Arch conversion pipeline.
+/// Runs the conversion pipeline selected by the input and output formats.
 fn convert(
     input: &Path,
     output: &Path,
-    profile: &str,
+    profile: Option<&str>,
     allow_unmapped: bool,
     dump_ir: Option<&Path>,
     map_path: Option<&Path>,
 ) -> Result<()> {
-    // 1. Read the outer `ar` archive and decompress control/data tarballs.
-    let package = formats::deb::archive::read_deb(input)?;
+    let input_format = detect_input_format(input)?;
+    let output_format = detect_output_format(output)?;
 
-    // 2. Parse `control` metadata and extract shell maintainer scripts
-    //    (debconf `config` scripts are rejected as untranslatable).
-    let control = formats::deb::control::parse_control_tar(&package.control_tar)
-        .with_context(|| format!("failed to parse control archive of {}", input.display()))?;
+    let (default_profile, target_profile) = match (input_format, output_format) {
+        (InputFormat::Deb, OutputFormat::Arch) => (PROFILE_DEBIAN_BOOKWORM, PROFILE_ARCHLINUX),
+        (InputFormat::Deb, OutputFormat::Rpm) => (PROFILE_DEBIAN_BOOKWORM, PROFILE_FEDORA_40),
+        (InputFormat::Arch, OutputFormat::Deb) => (PROFILE_ARCHLINUX, PROFILE_DEBIAN_BOOKWORM),
+        (InputFormat::Arch, OutputFormat::Rpm) => (PROFILE_ARCHLINUX, PROFILE_FEDORA_40),
+        (InputFormat::Rpm, OutputFormat::Deb) => (PROFILE_FEDORA_40, PROFILE_DEBIAN_BOOKWORM),
+        (InputFormat::Rpm, OutputFormat::Arch) => (PROFILE_FEDORA_40, PROFILE_ARCHLINUX),
+        _ => bail!(
+            "unsupported conversion from {} input to {} output \
+             (supported cross-format directions: .deb, Arch, and .rpm in any order)",
+            input_format_label(input_format),
+            output_format_label(output_format)
+        ),
+    };
+    let source_profile = profile.unwrap_or(default_profile);
+    let options = TranslateOptions { allow_unmapped };
 
-    // 3. Safely unpack `data.tar.*` into a temporary rootfs and build manifest.
     let work = tempfile::tempdir().context("failed to create temporary working directory")?;
     let rootfs = work.path().join("rootfs");
-    let manifest = rootfs::unpack_data_tar(&package.data_tar, &rootfs)
-        .with_context(|| format!("failed to unpack payload of {}", input.display()))?;
 
-    // 4. Load the dependency map: custom JSON file or built-in map.
-    let dependency_map = match map_path {
-        Some(path) => {
-            let json = std::fs::read_to_string(path)
-                .with_context(|| format!("failed to read dependency map {}", path.display()))?;
-            formats::deb::translate::DependencyMap::from_json(
-                &json,
-                profile,
-                formats::deb::translate::DEFAULT_TARGET,
-            )
-            .with_context(|| format!("invalid dependency map {}", path.display()))?
+    // 1-4. Read the source package, safely unpack its payload, load the
+    //      dependency map, and translate metadata into the shared IR.
+    let mut ir = match input_format {
+        InputFormat::Deb => {
+            let package = formats::deb::archive::read_deb(input)?;
+            let control = formats::deb::control::parse_control_tar(&package.control_tar)
+                .with_context(|| {
+                    format!("failed to parse control archive of {}", input.display())
+                })?;
+            let manifest = rootfs::unpack_data_tar(&package.data_tar, &rootfs)
+                .with_context(|| format!("failed to unpack payload of {}", input.display()))?;
+            let dependency_map = load_dependency_map(source_profile, target_profile, map_path)?;
+            formats::deb::translate::translate_deb(&control, manifest, &dependency_map, &options)
+                .with_context(|| format!("failed to translate metadata of {}", input.display()))?
         }
-        None => formats::deb::translate::DependencyMap::builtin(
-            profile,
-            formats::deb::translate::DEFAULT_TARGET,
-        )
-        .with_context(|| {
-            format!("failed to load built-in dependency map for profile {profile:?}")
-        })?,
+        InputFormat::Arch => {
+            let package = formats::arch::reader::read_arch_package(input)?;
+            let manifest = rootfs::unpack_arch_payload(&package.payload_tar, &rootfs)
+                .with_context(|| format!("failed to unpack payload of {}", input.display()))?;
+            let dependency_map = load_dependency_map(source_profile, target_profile, map_path)?;
+            formats::arch::translate::translate_arch(
+                &package.pkginfo,
+                manifest,
+                &dependency_map,
+                &options,
+            )
+            .with_context(|| format!("failed to translate metadata of {}", input.display()))?
+        }
+        InputFormat::Rpm => {
+            let package = formats::rpm::reader::read_rpm_package(input)?;
+            let manifest = rootfs::unpack_rpm_cpio(&package.payload_cpio, &rootfs)
+                .with_context(|| format!("failed to unpack payload of {}", input.display()))?;
+            let dependency_map = load_dependency_map(source_profile, target_profile, map_path)?;
+            formats::rpm::translate::translate_rpm(
+                &package.metadata,
+                manifest,
+                &dependency_map,
+                &options,
+            )
+            .with_context(|| format!("failed to translate metadata of {}", input.display()))?
+        }
     };
 
-    // 5. Normalize Debian metadata into the intermediate representation.
-    let mut ir = formats::deb::translate::translate_deb(
-        &control,
-        manifest,
-        &dependency_map,
-        &formats::deb::translate::TranslateOptions { allow_unmapped },
-    )
-    .with_context(|| format!("failed to translate metadata of {}", input.display()))?;
-
-    // 6. Write the Arch package with nFPM and fold writer notes into report.
-    let writer_notes = formats::arch::writer::write_arch_package(&ir, &rootfs, output)
-        .with_context(|| format!("failed to write output package {}", output.display()))?;
+    // 5. Write the target package and fold writer notes into the report.
+    let writer_notes = match output_format {
+        OutputFormat::Deb => formats::deb::writer::write_deb_package(&ir, &rootfs, output)
+            .with_context(|| format!("failed to write output package {}", output.display()))?,
+        OutputFormat::Arch => formats::arch::writer::write_arch_package(&ir, &rootfs, output)
+            .with_context(|| format!("failed to write output package {}", output.display()))?,
+        OutputFormat::Rpm => formats::rpm::writer::write_rpm_package(&ir, &rootfs, output)
+            .with_context(|| format!("failed to write output package {}", output.display()))?,
+    };
     ir.report.dropped.extend(writer_notes);
 
-    // 7. Optionally dump the IR as JSON for debugging/inspection.
+    // Optionally dump the IR as JSON for debugging/inspection.
     if let Some(path) = dump_ir {
         let json = serde_json::to_string_pretty(&ir).context("failed to serialize IR to JSON")?;
         std::fs::write(path, format!("{json}\n"))
             .with_context(|| format!("failed to write IR to {}", path.display()))?;
     }
 
-    // 8. Print the conversion report (mappings, warnings, dropped items).
+    // Print the conversion report (mappings, warnings, dropped items).
     print_report(input, output, &ir);
     Ok(())
+}
+
+/// Loads the built-in or custom dependency map for the selected profiles.
+fn load_dependency_map(
+    source_profile: &str,
+    target_profile: &str,
+    map_path: Option<&Path>,
+) -> Result<DependencyMap> {
+    match map_path {
+        Some(path) => {
+            let json = std::fs::read_to_string(path)
+                .with_context(|| format!("failed to read dependency map {}", path.display()))?;
+            DependencyMap::from_json(&json, source_profile, target_profile)
+                .with_context(|| format!("invalid dependency map {}", path.display()))
+        }
+        None => DependencyMap::builtin(source_profile, target_profile).with_context(|| {
+            format!("failed to load built-in dependency map for profile {source_profile:?}")
+        }),
+    }
+}
+
+/// Detects the input package format from its leading container magic bytes,
+/// with a file-extension fallback for unusual/empty files.
+fn detect_input_format(path: &Path) -> Result<InputFormat> {
+    let mut file = std::fs::File::open(path)
+        .with_context(|| format!("failed to open input package {}", path.display()))?;
+    let mut header = [0u8; 512];
+    let read = file
+        .read(&mut header)
+        .with_context(|| format!("failed to read header of {}", path.display()))?;
+    let bytes = &header[..read];
+
+    if bytes.starts_with(b"!<arch>\n") {
+        return Ok(InputFormat::Deb);
+    }
+    if bytes.starts_with(&[0xed, 0xab, 0xee, 0xdb]) {
+        return Ok(InputFormat::Rpm);
+    }
+    if bytes.starts_with(&[0x28, 0xb5, 0x2f, 0xfd])
+        || bytes.starts_with(&[0xfd, b'7', b'z', b'X', b'Z', 0x00])
+        || bytes.starts_with(&[0x1f, 0x8b])
+        || (bytes.len() >= 262 && &bytes[257..262] == b"ustar")
+    {
+        return Ok(InputFormat::Arch);
+    }
+
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("");
+    if name.ends_with(".deb") {
+        Ok(InputFormat::Deb)
+    } else if name.ends_with(".rpm") {
+        Ok(InputFormat::Rpm)
+    } else if is_arch_package_name(name) {
+        Ok(InputFormat::Arch)
+    } else {
+        bail!(
+            "cannot detect input package format from {} \
+             (expected a .deb, Arch .pkg.tar.*, or .rpm package)",
+            path.display()
+        )
+    }
+}
+
+/// Detects the output package format from the output file name extension.
+fn detect_output_format(path: &Path) -> Result<OutputFormat> {
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .with_context(|| format!("output path has no file name: {}", path.display()))?;
+    if name.ends_with(".deb") {
+        Ok(OutputFormat::Deb)
+    } else if name.ends_with(".rpm") {
+        Ok(OutputFormat::Rpm)
+    } else if is_arch_package_name(name) {
+        Ok(OutputFormat::Arch)
+    } else {
+        bail!(
+            "cannot detect output package format from {name:?} \
+             (use a .deb, .rpm, or .pkg.tar.zst/.pkg.tar.xz/.pkg.tar.gz/.pkg.tar extension)"
+        )
+    }
+}
+
+fn is_arch_package_name(name: &str) -> bool {
+    name.ends_with(".pkg.tar.zst")
+        || name.ends_with(".pkg.tar.xz")
+        || name.ends_with(".pkg.tar.gz")
+        || name.ends_with(".pkg.tar")
+}
+
+fn input_format_label(format: InputFormat) -> &'static str {
+    match format {
+        InputFormat::Deb => ".deb",
+        InputFormat::Arch => "Arch",
+        InputFormat::Rpm => ".rpm",
+    }
+}
+
+fn output_format_label(format: OutputFormat) -> &'static str {
+    match format {
+        OutputFormat::Deb => ".deb",
+        OutputFormat::Arch => "Arch",
+        OutputFormat::Rpm => ".rpm",
+    }
 }
 
 /// Prints a human-readable conversion report to stdout.
