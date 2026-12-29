@@ -1,0 +1,43 @@
+{
+  "profiles": {
+    "debian-bookworm": {
+      "libc6": "c-library",
+      "libstdc++6": "cxx-runtime",
+      "libgcc-s1": "cxx-runtime",
+      "zlib1g": "zlib",
+      "libssl3": "ssl",
+      "libgtk-3-0": "gtk3",
+      "libgtk-4-1": "gtk4",
+      "libglib2.0-0": "glib2",
+      "libx11-6": "x11",
+      "libwayland-client0": "wayland-client",
+      "libfreetype6": "freetype",
+      "libfontconfig1": "fontconfig",
+      "libcairo2": "cairo",
+      "libpango-1.0-0": "pango",
+      "libsdl2-2.0-0": "sdl2",
+      "liblzma5": "lzma",
+      "libdbus-1-3": "dbus"
+    }
+  },
+  "targets": {
+    "archlinux": {
+      "c-library": "glibc",
+      "cxx-runtime": "gcc-libs",
+      "zlib": "zlib",
+      "ssl": "openssl",
+      "gtk3": "gtk3",
+      "gtk4": "gtk4",
+      "glib2": "glib2",
+      "x11": "libx11",
+      "wayland-client": "wayland",
+      "freetype": "freetype2",
+      "fontconfig": "fontconfig",
+      "cairo": "cairo",
+      "pango": "pango",
+      "sdl2": "sdl2",
+      "lzma": "xz",
+      "dbus": "dbus"
+    }
+  }
+}
