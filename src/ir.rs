@@ -13,7 +13,7 @@ use crate::rootfs::ManifestEntry;
 /// consumed by a writer.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PackageIR {
-    /// Reader format that produced this IR (for now always `"deb"`).
+    /// Reader format that produced this IR (e.g. `"deb"`).
     pub source_format: String,
     /// Package name.
     pub name: String,
@@ -33,7 +33,7 @@ pub struct PackageIR {
     pub priority: Option<String>,
     /// Dependencies and other package relationships.
     pub relations: PackageRelations,
-    /// Lifecycle scripts modeled as events (always empty in Milestone 1).
+    /// Lifecycle scripts modeled as events.
     pub scripts: Vec<LifecycleScript>,
     /// File manifest of the unpacked payload.
     pub files: Vec<ManifestEntry>,
@@ -137,7 +137,7 @@ pub struct PackageRelations {
 /// Lifecycle event a maintainer script attaches to.
 /// Script bodies are modeled per event; they are never blindly copied between
 /// formats because their arguments and semantics differ.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LifecycleEvent {
     /// Before installing or upgrading (Debian `preinst` `install`/`upgrade`).
@@ -159,7 +159,7 @@ pub enum LifecycleEvent {
 pub struct LifecycleScript {
     /// Which lifecycle moment triggers the script.
     pub event: LifecycleEvent,
-    /// Script body.
+    /// Shell body executed for the event (for example, an Arch `.INSTALL` function body).
     pub body: String,
 }
 

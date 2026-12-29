@@ -5,7 +5,9 @@
 //! `nfpm package --packager archlinux --config <file> --target <output>`.
 //!
 //! This module turns a [`PackageIR`] + extracted rootfs into that nFPM config
-//! and runs it. It never runs package maintainer scripts.
+//! and runs it. It never *executes* package maintainer scripts during
+//! conversion; lifecycle scripts from the IR are written into nFPM script files
+//! and embedded into the output package's `.INSTALL` by nFPM.
 #![allow(dead_code)] // Some helpers are used by tests / future steps.
 
 use std::fs;
@@ -16,7 +18,7 @@ use anyhow::{Context, Result, bail};
 use serde::Serialize;
 
 use crate::formats::deb::translate::to_arch_version;
-use crate::ir::{Dependency, DependencyGroup, PackageIR};
+use crate::ir::{Dependency, DependencyGroup, LifecycleEvent, LifecycleScript, PackageIR};
 use crate::rootfs::{EntryKind, ManifestEntry};
 
 /// JSON config format expected by nFPM. Only the fields we need are included.
@@ -52,6 +54,12 @@ struct NfpmConfig {
     replaces: Vec<String>,
     /// Don't let nFPM treat `*`, `?`, `[` inside file names as glob patterns.
     disable_globbing: bool,
+    /// Lifecycle script files for install/remove hooks (nFPM reads these paths).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    scripts: Option<NfpmScripts>,
+    /// Arch-specific upgrade hooks (nFPM maps these into `.INSTALL`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    archlinux: Option<NfpmArchLinux>,
     contents: Vec<NfpmContent>,
 }
 
@@ -68,6 +76,34 @@ struct NfpmContent {
     kind: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     file_info: Option<NfpmFileInfo>,
+}
+
+/// nFPM top-level lifecycle script paths.
+#[derive(Debug, Serialize)]
+struct NfpmScripts {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    preinstall: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    postinstall: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    preremove: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    postremove: Option<String>,
+}
+
+/// Arch-specific nFPM options.
+#[derive(Debug, Serialize)]
+struct NfpmArchLinux {
+    scripts: NfpmArchLinuxScripts,
+}
+
+/// Arch-only upgrade script paths supported by nFPM.
+#[derive(Debug, Serialize)]
+struct NfpmArchLinuxScripts {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    preupgrade: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    postupgrade: Option<String>,
 }
 
 /// File metadata nFPM writes into the package tar headers.
@@ -90,9 +126,9 @@ struct NfpmFileInfo {
 /// should be added to the conversion report (e.g. hard links flattened to
 /// regular files, dropped `Breaks` entries).
 pub fn write_arch_package(ir: &PackageIR, rootfs: &Path, output: &Path) -> Result<Vec<String>> {
-    let (config, notes) = build_config(ir, rootfs)?;
-
     let work = tempfile::tempdir().context("failed to create temp directory for nFPM config")?;
+    let (config, notes) = build_config(ir, rootfs, work.path())?;
+
     let config_path = work.path().join("nfpm.json");
     let json = serde_json::to_string_pretty(&config)
         .context("failed to serialize nFPM configuration to JSON")?;
@@ -132,11 +168,16 @@ pub fn write_arch_package(ir: &PackageIR, rootfs: &Path, output: &Path) -> Resul
 
 /// Converts the IR into the serde-serializable nFPM config.
 /// Kept separate from process execution so it can be unit-tested.
-fn build_config(ir: &PackageIR, rootfs: &Path) -> Result<(NfpmConfig, Vec<String>)> {
+fn build_config(
+    ir: &PackageIR,
+    rootfs: &Path,
+    work_dir: &Path,
+) -> Result<(NfpmConfig, Vec<String>)> {
     let arch_version = to_arch_version(&ir.version)
         .context("cannot convert package version to Arch pkgver/pkgrel")?;
 
     let mut notes: Vec<String> = Vec::new();
+    let (scripts, archlinux) = write_lifecycle_scripts(&ir.scripts, work_dir)?;
 
     // Relationship arrays: Arch dependency strings cannot express alternatives.
     let depends = format_relation_list(&ir.relations.depends, "Depends")?;
@@ -176,10 +217,112 @@ fn build_config(ir: &PackageIR, rootfs: &Path) -> Result<(NfpmConfig, Vec<String
         conflicts,
         replaces,
         disable_globbing: true,
+        scripts,
+        archlinux,
         contents,
     };
 
     Ok((config, notes))
+}
+
+/// Writes each lifecycle script body to a file under `work_dir/scripts` and
+/// returns the nFPM config fields pointing at those files.
+fn write_lifecycle_scripts(
+    scripts: &[LifecycleScript],
+    work_dir: &Path,
+) -> Result<(Option<NfpmScripts>, Option<NfpmArchLinux>)> {
+    if scripts.is_empty() {
+        return Ok((None, None));
+    }
+
+    let script_dir = work_dir.join("scripts");
+    fs::create_dir_all(&script_dir)
+        .with_context(|| format!("failed to create script directory {}", script_dir.display()))?;
+
+    let mut preinstall = None;
+    let mut postinstall = None;
+    let mut preremove = None;
+    let mut postremove = None;
+    let mut preupgrade = None;
+    let mut postupgrade = None;
+
+    for script in scripts {
+        let event_name = lifecycle_event_name(script.event);
+        let path = script_dir.join(format!("{event_name}.sh"));
+        fs::write(&path, &script.body)
+            .with_context(|| format!("failed to write lifecycle script {event_name}"))?;
+        let path_string = path
+            .to_str()
+            .with_context(|| format!("non-UTF-8 script path {}", path.display()))?
+            .to_string();
+
+        match script.event {
+            LifecycleEvent::PreInstall => {
+                set_script_slot(&mut preinstall, event_name, path_string)?
+            }
+            LifecycleEvent::PostInstall => {
+                set_script_slot(&mut postinstall, event_name, path_string)?
+            }
+            LifecycleEvent::PreRemove => set_script_slot(&mut preremove, event_name, path_string)?,
+            LifecycleEvent::PostRemove => {
+                set_script_slot(&mut postremove, event_name, path_string)?
+            }
+            LifecycleEvent::PreUpgrade => {
+                set_script_slot(&mut preupgrade, event_name, path_string)?
+            }
+            LifecycleEvent::PostUpgrade => {
+                set_script_slot(&mut postupgrade, event_name, path_string)?
+            }
+        }
+    }
+
+    let scripts = if preinstall.is_some()
+        || postinstall.is_some()
+        || preremove.is_some()
+        || postremove.is_some()
+    {
+        Some(NfpmScripts {
+            preinstall,
+            postinstall,
+            preremove,
+            postremove,
+        })
+    } else {
+        None
+    };
+
+    let archlinux = if preupgrade.is_some() || postupgrade.is_some() {
+        Some(NfpmArchLinux {
+            scripts: NfpmArchLinuxScripts {
+                preupgrade,
+                postupgrade,
+            },
+        })
+    } else {
+        None
+    };
+
+    Ok((scripts, archlinux))
+}
+
+/// Stable filename/key stem for a lifecycle event.
+fn lifecycle_event_name(event: LifecycleEvent) -> &'static str {
+    match event {
+        LifecycleEvent::PreInstall => "preinstall",
+        LifecycleEvent::PostInstall => "postinstall",
+        LifecycleEvent::PreRemove => "preremove",
+        LifecycleEvent::PostRemove => "postremove",
+        LifecycleEvent::PreUpgrade => "preupgrade",
+        LifecycleEvent::PostUpgrade => "postupgrade",
+    }
+}
+
+/// Stores one script path and rejects duplicate scripts for the same event.
+fn set_script_slot(slot: &mut Option<String>, event_name: &str, path: String) -> Result<()> {
+    if slot.replace(path).is_some() {
+        bail!("duplicate lifecycle script for `{event_name}`");
+    }
+    Ok(())
 }
 
 /// Formats a list of relationship groups (commas in Debian) for nFPM.
@@ -506,7 +649,8 @@ mod tests {
     fn builds_nfpm_config_from_ir() {
         let ir = sample_ir();
         let rootfs = Path::new("/tmp/opencode/fake-rootfs");
-        let (config, notes) = build_config(&ir, rootfs).unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let (config, notes) = build_config(&ir, rootfs, work.path()).unwrap();
 
         let value = serde_json::to_value(&config).unwrap();
         assert_eq!(value["name"], "hello");
@@ -565,7 +709,9 @@ mod tests {
             mtime: 1_234_567_890,
         });
 
-        let (config, notes) = build_config(&ir, Path::new("/tmp/opencode/fake-rootfs")).unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let (config, notes) =
+            build_config(&ir, Path::new("/tmp/opencode/fake-rootfs"), work.path()).unwrap();
         assert_eq!(config.contents.len(), 4);
         assert!(config.contents[3].file_info.is_some());
         assert_eq!(notes.len(), 1);
@@ -575,5 +721,92 @@ mod tests {
             notes[0]
         );
         assert!(notes[0].contains("regular file"), "{}", notes[0]);
+    }
+
+    #[test]
+    fn builds_config_with_lifecycle_scripts() {
+        let mut ir = sample_ir();
+        ir.relations.breaks.clear();
+        ir.scripts = vec![
+            LifecycleScript {
+                event: LifecycleEvent::PreInstall,
+                body: "echo pre-install\n".to_string(),
+            },
+            LifecycleScript {
+                event: LifecycleEvent::PostInstall,
+                body: "echo post-install\n".to_string(),
+            },
+            LifecycleScript {
+                event: LifecycleEvent::PreRemove,
+                body: "echo pre-remove\n".to_string(),
+            },
+            LifecycleScript {
+                event: LifecycleEvent::PostRemove,
+                body: "echo post-remove\n".to_string(),
+            },
+            LifecycleScript {
+                event: LifecycleEvent::PreUpgrade,
+                body: "echo pre-upgrade\n".to_string(),
+            },
+            LifecycleScript {
+                event: LifecycleEvent::PostUpgrade,
+                body: "echo post-upgrade\n".to_string(),
+            },
+        ];
+
+        let work = tempfile::tempdir().unwrap();
+        let (config, notes) =
+            build_config(&ir, Path::new("/tmp/opencode/fake-rootfs"), work.path()).unwrap();
+        assert!(notes.is_empty());
+        let value = serde_json::to_value(&config).unwrap();
+
+        let preinstall = value["scripts"]["preinstall"].as_str().unwrap();
+        let postinstall = value["scripts"]["postinstall"].as_str().unwrap();
+        let preremove = value["scripts"]["preremove"].as_str().unwrap();
+        let postremove = value["scripts"]["postremove"].as_str().unwrap();
+        let preupgrade = value["archlinux"]["scripts"]["preupgrade"]
+            .as_str()
+            .unwrap();
+        let postupgrade = value["archlinux"]["scripts"]["postupgrade"]
+            .as_str()
+            .unwrap();
+
+        assert!(preinstall.ends_with("preinstall.sh"));
+        assert!(postinstall.ends_with("postinstall.sh"));
+        assert!(preremove.ends_with("preremove.sh"));
+        assert!(postremove.ends_with("postremove.sh"));
+        assert!(preupgrade.ends_with("preupgrade.sh"));
+        assert!(postupgrade.ends_with("postupgrade.sh"));
+
+        assert_eq!(
+            fs::read_to_string(preinstall).unwrap(),
+            "echo pre-install\n"
+        );
+        assert_eq!(
+            fs::read_to_string(postupgrade).unwrap(),
+            "echo post-upgrade\n"
+        );
+    }
+
+    #[test]
+    fn rejects_duplicate_lifecycle_event() {
+        let mut ir = sample_ir();
+        ir.relations.breaks.clear();
+        ir.scripts = vec![
+            LifecycleScript {
+                event: LifecycleEvent::PostInstall,
+                body: "echo one\n".to_string(),
+            },
+            LifecycleScript {
+                event: LifecycleEvent::PostInstall,
+                body: "echo two\n".to_string(),
+            },
+        ];
+
+        let work = tempfile::tempdir().unwrap();
+        let err = build_config(&ir, Path::new("/tmp/opencode/fake-rootfs"), work.path())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("duplicate lifecycle script"), "{err}");
     }
 }

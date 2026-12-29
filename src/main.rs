@@ -96,8 +96,8 @@ fn convert(
     // 1. Read the outer `ar` archive and decompress control/data tarballs.
     let package = formats::deb::archive::read_deb(input)?;
 
-    // 2. Parse `control` metadata. This rejects maintainer scripts, which are
-    //    out of scope for Milestone 1.
+    // 2. Parse `control` metadata and extract shell maintainer scripts
+    //    (debconf `config` scripts are rejected as untranslatable).
     let control = formats::deb::control::parse_control_tar(&package.control_tar)
         .with_context(|| format!("failed to parse control archive of {}", input.display()))?;
 

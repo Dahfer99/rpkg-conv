@@ -15,10 +15,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 
-use crate::formats::deb::control::DebControl;
+use crate::formats::deb::control::{DebControl, DebScripts};
 use crate::ir::{
-    ConversionReport, Dependency, DependencyGroup, MappedDependency, PackageIR, PackageRelations,
-    Version, VersionConstraint, VersionOp,
+    ConversionReport, Dependency, DependencyGroup, LifecycleEvent, LifecycleScript,
+    MappedDependency, PackageIR, PackageRelations, Version, VersionConstraint, VersionOp,
 };
 use crate::rootfs::ManifestEntry;
 
@@ -161,93 +161,102 @@ pub fn translate_deb(
         )
     })?;
 
+    // ---- Maintainer scripts ----
+    // Shell scripts are mapped to Arch lifecycle events. Unsupported script
+    // interpreters fail here before any package is written.
+    let scripts = translate_scripts(&control.scripts, &mut warnings).with_context(|| {
+        format!(
+            "failed to translate maintainer scripts of package {:?}",
+            control.package
+        )
+    })?;
+
     // ---- Relationships ----
-    let mut relations = PackageRelations::default();
-
     // Hard dependencies are strict: unknown names fail unless allowed.
-    relations.depends = translate_relation_field(
-        control.depends.as_deref(),
-        "Depends",
-        map,
-        true,
-        options,
-        &mut mapped,
-        &mut warnings,
-        &mut unmapped_hard,
-    )?;
-    relations.pre_depends = translate_relation_field(
-        control.pre_depends.as_deref(),
-        "Pre-Depends",
-        map,
-        true,
-        options,
-        &mut mapped,
-        &mut warnings,
-        &mut unmapped_hard,
-    )?;
-
-    // Other relationship fields are lenient: unknown names are kept as-is and
-    // flagged in the report instead of blocking conversion.
-    relations.conflicts = translate_relation_field(
-        control.conflicts.as_deref(),
-        "Conflicts",
-        map,
-        false,
-        options,
-        &mut mapped,
-        &mut warnings,
-        &mut unmapped_hard,
-    )?;
-    relations.breaks = translate_relation_field(
-        control.breaks.as_deref(),
-        "Breaks",
-        map,
-        false,
-        options,
-        &mut mapped,
-        &mut warnings,
-        &mut unmapped_hard,
-    )?;
-    relations.provides = translate_relation_field(
-        control.provides.as_deref(),
-        "Provides",
-        map,
-        false,
-        options,
-        &mut mapped,
-        &mut warnings,
-        &mut unmapped_hard,
-    )?;
-    relations.replaces = translate_relation_field(
-        control.replaces.as_deref(),
-        "Replaces",
-        map,
-        false,
-        options,
-        &mut mapped,
-        &mut warnings,
-        &mut unmapped_hard,
-    )?;
-    relations.recommends = translate_relation_field(
-        control.recommends.as_deref(),
-        "Recommends",
-        map,
-        false,
-        options,
-        &mut mapped,
-        &mut warnings,
-        &mut unmapped_hard,
-    )?;
-    relations.suggests = translate_relation_field(
-        control.suggests.as_deref(),
-        "Suggests",
-        map,
-        false,
-        options,
-        &mut mapped,
-        &mut warnings,
-        &mut unmapped_hard,
-    )?;
+    let relations = PackageRelations {
+        depends: translate_relation_field(
+            control.depends.as_deref(),
+            "Depends",
+            map,
+            true,
+            options,
+            &mut mapped,
+            &mut warnings,
+            &mut unmapped_hard,
+        )?,
+        pre_depends: translate_relation_field(
+            control.pre_depends.as_deref(),
+            "Pre-Depends",
+            map,
+            true,
+            options,
+            &mut mapped,
+            &mut warnings,
+            &mut unmapped_hard,
+        )?,
+        // Other relationship fields are lenient: unknown names are kept as-is
+        // and flagged in the report instead of blocking conversion.
+        conflicts: translate_relation_field(
+            control.conflicts.as_deref(),
+            "Conflicts",
+            map,
+            false,
+            options,
+            &mut mapped,
+            &mut warnings,
+            &mut unmapped_hard,
+        )?,
+        breaks: translate_relation_field(
+            control.breaks.as_deref(),
+            "Breaks",
+            map,
+            false,
+            options,
+            &mut mapped,
+            &mut warnings,
+            &mut unmapped_hard,
+        )?,
+        provides: translate_relation_field(
+            control.provides.as_deref(),
+            "Provides",
+            map,
+            false,
+            options,
+            &mut mapped,
+            &mut warnings,
+            &mut unmapped_hard,
+        )?,
+        replaces: translate_relation_field(
+            control.replaces.as_deref(),
+            "Replaces",
+            map,
+            false,
+            options,
+            &mut mapped,
+            &mut warnings,
+            &mut unmapped_hard,
+        )?,
+        recommends: translate_relation_field(
+            control.recommends.as_deref(),
+            "Recommends",
+            map,
+            false,
+            options,
+            &mut mapped,
+            &mut warnings,
+            &mut unmapped_hard,
+        )?,
+        suggests: translate_relation_field(
+            control.suggests.as_deref(),
+            "Suggests",
+            map,
+            false,
+            options,
+            &mut mapped,
+            &mut warnings,
+            &mut unmapped_hard,
+        )?,
+    };
 
     // Fail after checking all fields so the user sees every unmapped name.
     if !unmapped_hard.is_empty() {
@@ -296,9 +305,7 @@ pub fn translate_deb(
         section: control.section.clone(),
         priority: control.priority.clone(),
         relations,
-        // Milestone 1 rejects maintainer scripts during control parsing, so
-        // the IR script list is always empty here.
-        scripts: Vec::new(),
+        scripts,
         files: manifest,
         report,
     })
@@ -604,14 +611,14 @@ fn translate_relation_field(
                 }
             }
 
-            if let Some(constraint) = &dependency.constraint {
-                if constraint.version.raw.contains('~') {
-                    warnings.insert(format!(
-                        "version constraint {:?} in {field_name} contains '~'; \
-                         pacman sorts pre-release versions differently from Debian (kept as-is)",
-                        constraint.version.raw
-                    ));
-                }
+            if let Some(constraint) = &dependency.constraint
+                && constraint.version.raw.contains('~')
+            {
+                warnings.insert(format!(
+                    "version constraint {:?} in {field_name} contains '~'; \
+                     pacman sorts pre-release versions differently from Debian (kept as-is)",
+                    constraint.version.raw
+                ));
             }
         }
     }
@@ -626,6 +633,324 @@ fn join_raw_groups(groups: &[DependencyGroup]) -> String {
         .map(|group| group.raw.as_str())
         .collect::<Vec<_>>()
         .join(", ")
+}
+
+/// Shell interpreter used by a Debian maintainer script.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ScriptInterpreter {
+    /// POSIX shell (`/bin/sh`, also used for Debian's `/bin/dash` scripts).
+    Sh,
+    /// Bash (`/bin/bash`).
+    Bash,
+}
+
+/// Shell invocation details parsed from a script's shebang.
+struct ScriptShell {
+    /// Interpreter to run the script with.
+    interpreter: ScriptInterpreter,
+    /// Shell option flags from the shebang (for example `-e` in `#!/bin/sh -e`).
+    flags: Vec<String>,
+}
+
+impl ScriptInterpreter {
+    /// Reads the script shebang and maps it to an interpreter available on
+    /// Arch. Scripts without a shebang default to `/bin/sh`.
+    fn detect(script_name: &str, body: &str) -> Result<ScriptShell> {
+        let mut flags = Vec::new();
+
+        let default = || ScriptShell {
+            interpreter: Self::Sh,
+            flags: Vec::new(),
+        };
+        let Some(first_line) = body.lines().next() else {
+            return Ok(default());
+        };
+        let Some(shebang) = first_line.strip_prefix("#!") else {
+            return Ok(default());
+        };
+
+        let mut words = shebang.split_whitespace();
+        let program = words.next().unwrap_or("");
+        let mut base = program.rsplit('/').next().unwrap_or(program);
+        // `#!/usr/bin/env bash` -> look at the command passed to `env`.
+        if base == "env" {
+            // Skip options passed to `env` itself (e.g. `env -S bash -e`).
+            let mut next = words.next().unwrap_or("");
+            while next.starts_with('-') {
+                next = words.next().unwrap_or("");
+            }
+            base = next.rsplit('/').next().unwrap_or(next);
+        }
+
+        let interpreter = match base {
+            "sh" | "dash" => Self::Sh,
+            "bash" => Self::Bash,
+            other => bail!(
+                "unsupported interpreter {other:?} in Debian `{script_name}` script \
+                 (only sh and bash scripts can be translated)"
+            ),
+        };
+
+        // Linux passes the rest of the shebang as an optional argument. Keep
+        // only option groups made of flags understood by both sh and bash.
+        for word in words {
+            if word.starts_with('-')
+                && word.len() > 1
+                && word[1..]
+                    .chars()
+                    .all(|c| matches!(c, 'e' | 'u' | 'x' | 'v'))
+            {
+                flags.push(word.to_string());
+            }
+        }
+
+        Ok(ScriptShell { interpreter, flags })
+    }
+
+    /// Absolute interpreter path available in the pacman chroot.
+    fn program(self) -> &'static str {
+        match self {
+            Self::Sh => "/bin/sh",
+            Self::Bash => "/bin/bash",
+        }
+    }
+}
+
+/// Picks a heredoc delimiter that does not appear as a line in the script.
+fn heredoc_delimiter(body: &str) -> String {
+    let base = "PKGCONV_DEB_SCRIPT_EOF";
+    let collides = |candidate: &str| body.lines().any(|line| line == candidate);
+    if !collides(base) {
+        return base.to_string();
+    }
+    let mut counter = 1;
+    loop {
+        let candidate = format!("{base}_{counter}");
+        if !collides(&candidate) {
+            return candidate;
+        }
+        counter += 1;
+    }
+}
+
+/// Builds an Arch `.INSTALL` function body that runs the original Debian
+/// script through its shell interpreter with Debian's action argument(s).
+///
+/// The script body is embedded in a quoted heredoc, so its own `$1`, `$2`,
+/// `exit` calls, and `set -e` stay isolated in a child shell process.
+fn render_script_invocation(
+    script_name: &str,
+    body: &str,
+    action: &str,
+    extra_args: &[&str],
+) -> Result<String> {
+    let shell = ScriptInterpreter::detect(script_name, body)?;
+    let delimiter = heredoc_delimiter(body);
+
+    let mut command = shell.interpreter.program().to_string();
+    // Preserve shebang flags such as `-e`; the shebang line itself is only a
+    // comment once the body is piped to the child shell via stdin.
+    for flag in &shell.flags {
+        command.push(' ');
+        command.push_str(flag);
+    }
+    command.push_str(" -s -- ");
+    command.push_str(action);
+    for arg in extra_args {
+        command.push(' ');
+        command.push_str(arg);
+    }
+
+    let mut code = format!("{command} <<'{delimiter}' || return $?\n");
+    code.push_str(body);
+    if !body.ends_with('\n') {
+        code.push('\n');
+    }
+    code.push_str(&delimiter);
+    code.push('\n');
+    Ok(code)
+}
+
+/// Appends one script invocation to a lifecycle event's body.
+fn add_script_invocation(
+    per_event: &mut BTreeMap<LifecycleEvent, Vec<String>>,
+    event: LifecycleEvent,
+    script_name: &str,
+    body: &str,
+    action: &str,
+    extra_args: &[&str],
+) -> Result<()> {
+    let code = render_script_invocation(script_name, body, action, extra_args)?;
+    per_event.entry(event).or_default().push(code);
+    Ok(())
+}
+
+/// Translates Debian maintainer scripts into Arch lifecycle scripts.
+///
+/// Debian invokes one script per phase and selects the action with `$1`;
+/// Arch invokes separate functions per lifecycle event. Each generated body
+/// runs the original script body with the matching Debian action:
+///
+/// - `preinst` -> `pre_install install`, `pre_upgrade upgrade "$old"`
+/// - `postinst` -> `post_install configure`, `post_upgrade configure "$old"`
+/// - `prerm` -> `pre_upgrade upgrade "$new"`, `pre_remove remove`
+/// - `postrm` -> `post_upgrade upgrade "$new"`, `post_remove remove`
+///
+/// On upgrade, Arch passes `$1 = new version` and `$2 = old version`.
+fn translate_scripts(
+    scripts: &DebScripts,
+    warnings: &mut BTreeSet<String>,
+) -> Result<Vec<LifecycleScript>> {
+    if scripts.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut per_event: BTreeMap<LifecycleEvent, Vec<String>> = BTreeMap::new();
+
+    // Fresh install.
+    if let Some(body) = &scripts.preinst {
+        add_script_invocation(
+            &mut per_event,
+            LifecycleEvent::PreInstall,
+            "preinst",
+            body,
+            "install",
+            &[],
+        )?;
+    }
+    if let Some(body) = &scripts.postinst {
+        add_script_invocation(
+            &mut per_event,
+            LifecycleEvent::PostInstall,
+            "postinst",
+            body,
+            "configure",
+            &[],
+        )?;
+    }
+
+    // Upgrade. Order mirrors dpkg: old prerm, new preinst, old postrm, new postinst.
+    if let Some(body) = &scripts.prerm {
+        add_script_invocation(
+            &mut per_event,
+            LifecycleEvent::PreUpgrade,
+            "prerm",
+            body,
+            "upgrade",
+            &["\"$1\""],
+        )?;
+    }
+    if let Some(body) = &scripts.preinst {
+        add_script_invocation(
+            &mut per_event,
+            LifecycleEvent::PreUpgrade,
+            "preinst",
+            body,
+            "upgrade",
+            &["\"$2\""],
+        )?;
+    }
+    if let Some(body) = &scripts.postrm {
+        add_script_invocation(
+            &mut per_event,
+            LifecycleEvent::PostUpgrade,
+            "postrm",
+            body,
+            "upgrade",
+            &["\"$1\""],
+        )?;
+    }
+    if let Some(body) = &scripts.postinst {
+        add_script_invocation(
+            &mut per_event,
+            LifecycleEvent::PostUpgrade,
+            "postinst",
+            body,
+            "configure",
+            &["\"$2\""],
+        )?;
+    }
+
+    // Removal.
+    if let Some(body) = &scripts.prerm {
+        add_script_invocation(
+            &mut per_event,
+            LifecycleEvent::PreRemove,
+            "prerm",
+            body,
+            "remove",
+            &[],
+        )?;
+    }
+    if let Some(body) = &scripts.postrm {
+        add_script_invocation(
+            &mut per_event,
+            LifecycleEvent::PostRemove,
+            "postrm",
+            body,
+            "remove",
+            &[],
+        )?;
+    }
+
+    // Make the semantic gap visible in the conversion report.
+    warnings.insert(
+        "maintainer scripts were translated to Arch lifecycle hooks; original Debian script \
+         bodies run via sh/bash and may reference Debian-only tools"
+            .to_string(),
+    );
+    if let Some(body) = &scripts.postrm
+        && body.contains("purge")
+    {
+        warnings.insert(
+            "Debian `postrm purge` has no Arch equivalent (pacman has no purge step) and is \
+             not run"
+                .to_string(),
+        );
+    }
+
+    // Warn about common Debian-only helpers referenced by the scripts.
+    const DEBIAN_ONLY_TOOLS: &[&str] = &[
+        "dpkg",
+        "debconf",
+        "ucf",
+        "update-rc.d",
+        "invoke-rc.d",
+        "deb-systemd-helper",
+        "deb-systemd-invoke",
+        "dpkg-maintscript-helper",
+        "update-alternatives",
+    ];
+    let named_scripts = [
+        ("preinst", &scripts.preinst),
+        ("postinst", &scripts.postinst),
+        ("prerm", &scripts.prerm),
+        ("postrm", &scripts.postrm),
+    ];
+    for (script_name, body) in named_scripts {
+        let Some(body) = body else { continue };
+        let found: Vec<&str> = DEBIAN_ONLY_TOOLS
+            .iter()
+            .copied()
+            .filter(|tool| body.contains(tool))
+            .collect();
+        if !found.is_empty() {
+            warnings.insert(format!(
+                "maintainer script `{script_name}` references Debian-only command(s): {}; \
+                 they likely do not exist on Arch",
+                found.join(", ")
+            ));
+        }
+    }
+
+    let scripts = per_event
+        .into_iter()
+        .map(|(event, bodies)| LifecycleScript {
+            event,
+            body: bodies.concat(),
+        })
+        .collect();
+    Ok(scripts)
 }
 
 #[cfg(test)]
@@ -670,6 +995,7 @@ mod tests {
             breaks: None,
             provides: None,
             replaces: None,
+            scripts: DebScripts::default(),
         }
     }
 
@@ -1022,5 +1348,220 @@ mod tests {
         .unwrap_err()
         .to_string();
         assert!(err.contains("cannot translate architecture"), "{err}");
+    }
+
+    // ---- Maintainer scripts ----
+
+    #[test]
+    fn translates_debian_scripts_to_lifecycle_events() {
+        let map = test_map();
+        let mut control = sample_control();
+        control.scripts = DebScripts {
+            preinst: Some("#!/bin/sh\necho preinst \"$1\"\n".to_string()),
+            postinst: Some(
+                "#!/bin/bash\necho postinst \"$1\" \"$2\"\ndpkg --version >/dev/null || true\n"
+                    .to_string(),
+            ),
+            prerm: Some("#!/bin/sh\necho prerm \"$1\"\n".to_string()),
+            postrm: Some("#!/bin/sh\ncase \"$1\" in purge) echo purge ;; esac\n".to_string()),
+        };
+
+        let ir = translate_deb(
+            &control,
+            sample_manifest(),
+            &map,
+            &TranslateOptions::default(),
+        )
+        .unwrap();
+
+        let events: Vec<LifecycleEvent> = ir.scripts.iter().map(|s| s.event).collect();
+        assert_eq!(
+            events,
+            vec![
+                LifecycleEvent::PreInstall,
+                LifecycleEvent::PostInstall,
+                LifecycleEvent::PreRemove,
+                LifecycleEvent::PostRemove,
+                LifecycleEvent::PreUpgrade,
+                LifecycleEvent::PostUpgrade,
+            ]
+        );
+
+        let body = |event: LifecycleEvent| {
+            ir.scripts
+                .iter()
+                .find(|script| script.event == event)
+                .unwrap()
+                .body
+                .clone()
+        };
+
+        let pre_install = body(LifecycleEvent::PreInstall);
+        assert!(
+            pre_install
+                .starts_with("/bin/sh -s -- install <<'PKGCONV_DEB_SCRIPT_EOF' || return $?\n"),
+            "{pre_install}"
+        );
+        assert!(
+            pre_install.contains("echo preinst \"$1\"\n"),
+            "{pre_install}"
+        );
+        assert!(
+            pre_install.ends_with("\nPKGCONV_DEB_SCRIPT_EOF\n"),
+            "{pre_install}"
+        );
+
+        let post_install = body(LifecycleEvent::PostInstall);
+        assert!(
+            post_install.starts_with("/bin/bash -s -- configure <<"),
+            "{post_install}"
+        );
+        assert!(post_install.contains("echo postinst"), "{post_install}");
+
+        let pre_upgrade = body(LifecycleEvent::PreUpgrade);
+        assert!(
+            pre_upgrade.contains("/bin/sh -s -- upgrade \"$1\" <<"),
+            "{pre_upgrade}"
+        );
+        assert!(
+            pre_upgrade.contains("/bin/sh -s -- upgrade \"$2\" <<"),
+            "{pre_upgrade}"
+        );
+        // dpkg calls old prerm before new preinst.
+        let prerm_pos = pre_upgrade.find("echo prerm").unwrap();
+        let preinst_pos = pre_upgrade.find("echo preinst").unwrap();
+        assert!(prerm_pos < preinst_pos, "{pre_upgrade}");
+
+        let post_upgrade = body(LifecycleEvent::PostUpgrade);
+        assert!(
+            post_upgrade.contains("/bin/sh -s -- upgrade \"$1\" <<"),
+            "{post_upgrade}"
+        );
+        assert!(
+            post_upgrade.contains("/bin/bash -s -- configure \"$2\" <<"),
+            "{post_upgrade}"
+        );
+        // dpkg calls old postrm before new postinst configure.
+        let postrm_pos = post_upgrade.find("echo purge").unwrap();
+        let postinst_pos = post_upgrade.find("echo postinst").unwrap();
+        assert!(postrm_pos < postinst_pos, "{post_upgrade}");
+
+        assert!(body(LifecycleEvent::PreRemove).contains("/bin/sh -s -- remove <<"));
+        assert!(body(LifecycleEvent::PostRemove).contains("/bin/sh -s -- remove <<"));
+
+        assert!(
+            ir.report
+                .warnings
+                .iter()
+                .any(|w| w.contains("maintainer scripts were translated"))
+        );
+        assert!(
+            ir.report
+                .warnings
+                .iter()
+                .any(|w| w.contains("postrm purge") && w.contains("not run"))
+        );
+        assert!(
+            ir.report
+                .warnings
+                .iter()
+                .any(|w| w.contains("postinst") && w.contains("dpkg"))
+        );
+    }
+
+    #[test]
+    fn rejects_unsupported_maintainer_script_interpreter() {
+        let map = test_map();
+        let mut control = sample_control();
+        control.scripts.preinst = Some("#!/usr/bin/python3\nprint('hi')\n".to_string());
+
+        let err = translate_deb(
+            &control,
+            sample_manifest(),
+            &map,
+            &TranslateOptions::default(),
+        )
+        .unwrap_err();
+        let text = format!("{err:#}");
+        assert!(
+            text.contains("failed to translate maintainer scripts"),
+            "{text}"
+        );
+        assert!(text.contains("unsupported interpreter"), "{text}");
+        assert!(text.contains("python3"), "{text}");
+    }
+
+    #[test]
+    fn handles_script_without_trailing_newline_or_shebang() {
+        let map = test_map();
+        let mut control = sample_control();
+        control.scripts.postinst = Some("echo configured".to_string());
+
+        let ir = translate_deb(
+            &control,
+            sample_manifest(),
+            &map,
+            &TranslateOptions::default(),
+        )
+        .unwrap();
+        let post_install = ir
+            .scripts
+            .iter()
+            .find(|script| script.event == LifecycleEvent::PostInstall)
+            .unwrap();
+        assert_eq!(
+            post_install.body,
+            "/bin/sh -s -- configure <<'PKGCONV_DEB_SCRIPT_EOF' || return $?\n\
+             echo configured\n\
+             PKGCONV_DEB_SCRIPT_EOF\n"
+        );
+    }
+
+    #[test]
+    fn preserves_shell_flags_from_shebang() {
+        let map = test_map();
+        let mut control = sample_control();
+        control.scripts.postinst = Some("#!/bin/sh -e\necho hi\n".to_string());
+        control.scripts.prerm = Some("#!/usr/bin/env -S bash -eu\nexit 0\n".to_string());
+
+        let ir = translate_deb(
+            &control,
+            sample_manifest(),
+            &map,
+            &TranslateOptions::default(),
+        )
+        .unwrap();
+        let body = |event: LifecycleEvent| {
+            ir.scripts
+                .iter()
+                .find(|script| script.event == event)
+                .unwrap()
+                .body
+                .clone()
+        };
+        assert!(
+            body(LifecycleEvent::PostInstall).starts_with("/bin/sh -e -s -- configure <<"),
+            "{}",
+            body(LifecycleEvent::PostInstall)
+        );
+        assert!(
+            body(LifecycleEvent::PreRemove).starts_with("/bin/bash -eu -s -- remove <<"),
+            "{}",
+            body(LifecycleEvent::PreRemove)
+        );
+    }
+
+    #[test]
+    fn picks_heredoc_delimiter_not_present_in_script() {
+        // Matching text inside a longer line is harmless; only an exact line
+        // would terminate the heredoc early.
+        assert_eq!(
+            heredoc_delimiter("echo PKGCONV_DEB_SCRIPT_EOF\n"),
+            "PKGCONV_DEB_SCRIPT_EOF"
+        );
+        let body = "PKGCONV_DEB_SCRIPT_EOF\n";
+        assert_eq!(heredoc_delimiter(body), "PKGCONV_DEB_SCRIPT_EOF_1");
+        let body = "PKGCONV_DEB_SCRIPT_EOF\nPKGCONV_DEB_SCRIPT_EOF_1\n";
+        assert_eq!(heredoc_delimiter(body), "PKGCONV_DEB_SCRIPT_EOF_2");
     }
 }

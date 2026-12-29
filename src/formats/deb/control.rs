@@ -5,8 +5,10 @@
 //! - optional maintainer scripts: `preinst`, `postinst`, `prerm`, `postrm`, `config`
 //! - other metadata files such as `md5sums`, `conffiles`, `triggers`, ...
 //!
-//! Milestone 1 only handles packages **without** maintainer scripts, so this
-//! module fails with a clear error if any of those scripts are present.
+//! The shell maintainer scripts (`preinst`, `postinst`, `prerm`, `postrm`) are
+//! extracted as raw text and later translated into Arch lifecycle hooks.
+//! The debconf `config` script has no Arch equivalent, so packages shipping one
+//! are still rejected with a clear error.
 #![allow(dead_code)] // Wired into the conversion pipeline in upcoming steps.
 
 use std::io::Read;
@@ -14,9 +16,31 @@ use std::path::Path;
 
 use anyhow::{Context, Result, bail};
 
-/// Names of Debian maintainer scripts in `control.tar.*`.
-/// Their presence makes a package out of scope for Milestone 1.
-const MAINTAINER_SCRIPTS: &[&str] = &["preinst", "postinst", "prerm", "postrm", "config"];
+/// Raw Debian maintainer scripts extracted from `control.tar.*`.
+///
+/// Bodies are kept verbatim (including their shebang line); format-specific
+/// action mapping happens during translation into the IR.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct DebScripts {
+    /// Before installation or upgrade.
+    pub preinst: Option<String>,
+    /// After installation or upgrade.
+    pub postinst: Option<String>,
+    /// Before removal or upgrade.
+    pub prerm: Option<String>,
+    /// After removal or upgrade.
+    pub postrm: Option<String>,
+}
+
+impl DebScripts {
+    /// Returns true when no maintainer script is present.
+    pub fn is_empty(&self) -> bool {
+        self.preinst.is_none()
+            && self.postinst.is_none()
+            && self.prerm.is_none()
+            && self.postrm.is_none()
+    }
+}
 
 /// Package metadata parsed from the `control` file (deb822 format).
 ///
@@ -56,15 +80,17 @@ pub struct DebControl {
     pub provides: Option<String>,
     /// Raw `Replaces` field.
     pub replaces: Option<String>,
+    /// Maintainer scripts shipped in the control tarball.
+    pub scripts: DebScripts,
 }
 
-/// Reads the uncompressed `control.tar` bytes, extracts metadata, and rejects
-/// packages that ship maintainer scripts.
+/// Reads the uncompressed `control.tar` bytes and extracts metadata plus
+/// maintainer scripts.
 pub fn parse_control_tar(control_tar: &[u8]) -> Result<DebControl> {
     let mut archive = tar::Archive::new(control_tar);
 
     let mut control_text: Option<String> = None;
-    let mut scripts_found: Vec<String> = Vec::new();
+    let mut scripts = DebScripts::default();
 
     // Walk every entry in the control tarball.
     for entry_result in archive
@@ -80,30 +106,53 @@ pub fn parse_control_tar(control_tar: &[u8]) -> Result<DebControl> {
             .context("control tarball entry has an invalid path")?;
         let name = normalize_tar_path(&path);
 
-        if name == "control" {
-            let mut text = String::new();
-            entry
-                .read_to_string(&mut text)
-                .context("`control` file is not valid UTF-8")?;
-            control_text = Some(text);
-        } else if MAINTAINER_SCRIPTS.contains(&name.as_str()) {
-            // Remember all scripts so the error can list every offender.
-            scripts_found.push(name);
-        }
-        // Other metadata files (md5sums, conffiles, ...) are ignored for now.
-    }
+        match name.as_str() {
+            "control" => {
+                let mut text = String::new();
+                entry
+                    .read_to_string(&mut text)
+                    .context("`control` file is not valid UTF-8")?;
+                control_text = Some(text);
+            }
+            "config" => {
+                // Debconf configuration scripts are tied to Debian's debconf
+                // database and cannot be translated into Arch lifecycle hooks.
+                bail!(
+                    "package contains a debconf `config` maintainer script, \
+                     which has no Arch equivalent and cannot be translated"
+                );
+            }
+            "preinst" | "postinst" | "prerm" | "postrm" => {
+                // Control scripts must be regular files; reject symlinks or
+                // directories masquerading under a maintainer-script name.
+                if !entry.header().entry_type().is_file() {
+                    bail!("maintainer script `{name}` is not a regular file");
+                }
+                let mut body = String::new();
+                entry
+                    .read_to_string(&mut body)
+                    .with_context(|| format!("`{name}` maintainer script is not valid UTF-8"))?;
 
-    // Milestone 1 rule: do not try to translate maintainer scripts.
-    if !scripts_found.is_empty() {
-        bail!(
-            "package contains unsupported maintainer script(s): {} \
-             (Milestone 1 only supports packages without scripts)",
-            scripts_found.join(", ")
-        );
+                let slot = match name.as_str() {
+                    "preinst" => &mut scripts.preinst,
+                    "postinst" => &mut scripts.postinst,
+                    "prerm" => &mut scripts.prerm,
+                    "postrm" => &mut scripts.postrm,
+                    _ => unreachable!("matched maintainer script name"),
+                };
+                if slot.replace(body).is_some() {
+                    bail!("control tarball contains duplicate `{name}` maintainer script");
+                }
+            }
+            // Other metadata files (md5sums, conffiles, ...) are ignored for now.
+            _ => {}
+        }
     }
 
     let control_text = control_text.context("control tarball has no `control` file")?;
-    parse_control(&control_text)
+    let mut control = parse_control(&control_text)?;
+    control.scripts = scripts;
+    Ok(control)
 }
 
 /// Parses the deb822 text of a `control` file into [`DebControl`].
@@ -199,6 +248,9 @@ pub fn parse_control(text: &str) -> Result<DebControl> {
         breaks: take("breaks"),
         provides: take("provides"),
         replaces: take("replaces"),
+        // `parse_control` only reads the deb822 text; scripts are added by
+        // `parse_control_tar` from other tarball entries.
+        scripts: DebScripts::default(),
     })
 }
 
@@ -325,17 +377,58 @@ Description: Greeting program
     }
 
     #[test]
-    fn rejects_maintainer_scripts() {
+    fn parses_maintainer_scripts_from_control_tar() {
         let tar = build_tar(&[
             ("./control", SAMPLE_CONTROL.as_bytes()),
             ("./postinst", b"#!/bin/sh\necho hi\n"),
             ("./preinst", b"#!/bin/sh\nexit 0\n"),
+            ("./prerm", b"#!/bin/sh\necho bye\n"),
+            ("./postrm", b"#!/bin/sh\necho gone\n"),
+        ]);
+
+        let control = parse_control_tar(&tar).unwrap();
+        assert_eq!(control.package, "hello");
+        assert_eq!(
+            control.scripts.preinst.as_deref(),
+            Some("#!/bin/sh\nexit 0\n")
+        );
+        assert_eq!(
+            control.scripts.postinst.as_deref(),
+            Some("#!/bin/sh\necho hi\n")
+        );
+        assert_eq!(
+            control.scripts.prerm.as_deref(),
+            Some("#!/bin/sh\necho bye\n")
+        );
+        assert_eq!(
+            control.scripts.postrm.as_deref(),
+            Some("#!/bin/sh\necho gone\n")
+        );
+        assert!(!control.scripts.is_empty());
+    }
+
+    #[test]
+    fn rejects_debconf_config_script() {
+        let tar = build_tar(&[
+            ("./control", SAMPLE_CONTROL.as_bytes()),
+            ("./config", b"#!/bin/sh\necho configure\n"),
         ]);
 
         let err = parse_control_tar(&tar).unwrap_err().to_string();
-        assert!(err.contains("unsupported maintainer script"), "{err}");
-        assert!(err.contains("postinst"), "{err}");
-        assert!(err.contains("preinst"), "{err}");
+        assert!(err.contains("debconf `config`"), "{err}");
+        assert!(err.contains("no Arch equivalent"), "{err}");
+    }
+
+    #[test]
+    fn rejects_duplicate_maintainer_script() {
+        let tar = build_tar(&[
+            ("./control", SAMPLE_CONTROL.as_bytes()),
+            ("./postinst", b"#!/bin/sh\necho one\n"),
+            ("./postinst", b"#!/bin/sh\necho two\n"),
+        ]);
+
+        let err = parse_control_tar(&tar).unwrap_err().to_string();
+        assert!(err.contains("duplicate `postinst`"), "{err}");
     }
 
     #[test]

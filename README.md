@@ -6,8 +6,10 @@ A small Rust tool to convert Linux packages. **Milestone 1** implements:
 input.deb  ->  [reader]  ->  IR + rootfs/  ->  [nFPM writer]  ->  output.pkg.tar.zst
 ```
 
-It converts `.deb` packages into Arch Linux packages (`.pkg.tar.zst`) for
-self-contained applications **without maintainer scripts**.
+It converts `.deb` packages into Arch Linux packages (`.pkg.tar.zst`).
+Shell maintainer scripts (`preinst`, `postinst`, `prerm`, `postrm`) are
+translated into Arch `.INSTALL` lifecycle hooks; debconf `config` scripts are
+rejected because Arch has no equivalent.
 
 ## Requirements
 
@@ -59,8 +61,9 @@ Dropped:
    archive and decompresses `control.tar.*` / `data.tar.*` (gzip, xz, zstd, or
    plain tar), detected by magic bytes.
 2. **Control parser** (`src/formats/deb/control.rs`): parses the deb822
-   `control` file and rejects packages containing maintainer scripts
-   (`preinst`, `postinst`, `prerm`, `postrm`, `config`).
+   `control` file and extracts shell maintainer scripts (`preinst`,
+   `postinst`, `prerm`, `postrm`) from `control.tar.*` as raw text. A debconf
+   `config` script (no Arch equivalent) or duplicate script is rejected.
 3. **Safe rootfs unpack** (`src/rootfs.rs`): extracts `data.tar.*` into a
    temporary directory and builds a file manifest. It rejects absolute paths,
    `..` traversal, symlink escapes, writes through symlinks, unsafe hard links,
@@ -75,13 +78,43 @@ Dropped:
      (`<<` -> `<`, `>>` -> `>`, deprecated `<`/`>` -> `<=`/`>=`);
    - dependency-name mapping through the dependency map;
    - warnings for `~` versions (kept as-is because pacman sorts them
-     differently).
+     differently);
+   - maintainer-script translation: each Debian script body is wrapped in a
+     generated hook that runs it through `sh -s -- <action> [version]` (or
+     `bash`), with Debian action arguments mapped to Arch install/upgrade/
+     remove arguments (details below).
 5. **IR** (`src/ir.rs`): serde-serializable `PackageIR` holding metadata,
-   parsed relationships, lifecycle script model, file manifest, and report.
+   parsed relationships, lifecycle scripts per event, file manifest, and report.
 6. **Arch writer** (`src/formats/arch/writer.rs`): builds an nFPM JSON config
    from the IR + rootfs and runs
    `nfpm package --packager archlinux --config <cfg> --target <output>` as a
-   subprocess. Package scripts are never executed.
+   subprocess. Lifecycle scripts are written to temporary files and handed to
+   nFPM via `scripts` / `archlinux.scripts`; nFPM embeds them as functions in
+   the package's `.INSTALL`. Package scripts are never **executed** during
+   conversion.
+
+### Maintainer script mapping
+
+Debian selects an action with `$1`, while Arch calls separate `.INSTALL`
+functions with version arguments. The converter generates:
+
+| Arch hook | Debian script invocation |
+|---|---|
+| `pre_install` (`$1` = new version) | `preinst install` |
+| `post_install` (`$1` = new version) | `postinst configure` |
+| `pre_upgrade` (`$1` = new, `$2` = old) | `prerm upgrade "$1"`, then `preinst upgrade "$2"` |
+| `post_upgrade` (`$1` = new, `$2` = old) | `postrm upgrade "$1"`, then `postinst configure "$2"` |
+| `pre_remove` (`$1` = installed version) | `prerm remove` |
+| `post_remove` (`$1` = installed version) | `postrm remove` |
+
+The original Debian script body is embedded in a quoted heredoc and piped to
+`/bin/sh -s` (or `/bin/bash -s`) for the script's `sh`/`dash`/`bash` shebang,
+so its own `exit`, `set -e`, and positional parameters stay in a child shell
+and cannot abort the surrounding pacman hook. Shebang flags such as `-e` are
+preserved. Upgrade hooks mirror dpkg's ordering; Arch passes the new/old
+versions on `$1`/`$2`. The report warns that scripts run through sh/bash,
+flag Debian-only commands they reference (`dpkg`, `debconf`, `ucf`,
+`update-rc.d`, ...), and note that `postrm purge` is not run.
 
 ## Source layout
 
@@ -95,7 +128,7 @@ src/
     deb/
       mod.rs
       archive.rs          .deb ar container reader
-      control.rs          control file parser + script rejection
+      control.rs          control file parser + maintainer script extraction
       translate.rs        Debian metadata -> IR, dependency map
     arch/
       mod.rs
@@ -138,7 +171,16 @@ supply another file) has two sections:
 ## Current limitations (Milestone 1)
 
 - Only `.deb` -> Arch conversion; RPM and other directions are not implemented.
-- Packages with maintainer scripts are rejected.
+- Packages with a debconf `config` maintainer script are rejected (no Arch
+  equivalent). `preinst`/`postinst`/`prerm`/`postrm` scripts must be UTF-8
+  and use a `sh`/`dash`/`bash` shebang (or no shebang); other interpreters are
+  rejected.
+- Maintainer script translation is mechanical shell bridging, not semantic
+  rewriting: Debian failure/rollback actions (`abort-upgrade`, `abort-install`,
+  `failed-upgrade`, `deconfigure`, `triggered`) and `postrm purge` are not
+  invoked, and scripts referencing Debian-only tools (`dpkg`, `debconf`, `ucf`,
+  `update-rc.d`, ...) will likely fail at install time (warned in the report).
+  The `triggers` metadata file is ignored.
 - Only `amd64`, `arm64`, `i386`, and `all` architectures are supported.
 - Dependency alternatives (`a | b`) cannot be expressed in Arch dependency
   fields; the writer fails with a clear error if one is present.
@@ -162,10 +204,14 @@ supply another file) has two sections:
 cargo test
 ```
 
-- Unit tests cover the `.deb` reader, control parser/script detection, safe
+- Unit tests cover the `.deb` reader, control parser/script extraction, safe
   rootfs unpacking (including malicious paths/symlinks), version and
   dependency parsing, architecture mapping, dependency-map validation, IR
-  translation, nFPM config generation, and RFC 3339 timestamps.
+  translation (including script action/argument mapping and rejection of
+  unsupported interpreters), nFPM config generation (including lifecycle
+  scripts), and RFC 3339 timestamps.
 - Integration tests in `tests/convert.rs` build synthetic `.deb` fixtures,
   run the compiled `pkgconv` binary, and inspect the produced Arch package with
-  `pacman` and `bsdtar`. They require `nfpm`, `pacman`, and `bsdtar`.
+  `pacman` and `bsdtar` (including extracting `.INSTALL` and calling its
+  generated lifecycle functions for install, upgrade, and remove). They
+  require `nfpm`, `pacman`, and `bsdtar`.

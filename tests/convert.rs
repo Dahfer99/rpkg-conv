@@ -106,11 +106,22 @@ fn build_data_tar() -> Vec<u8> {
 }
 
 fn build_deb(control_text: &str, data_tar: &[u8]) -> Vec<u8> {
+    build_deb_with_scripts(control_text, data_tar, &[])
+}
+
+fn build_deb_with_scripts(
+    control_text: &str,
+    data_tar: &[u8],
+    scripts: &[(&str, &[u8])],
+) -> Vec<u8> {
     let control_tar = {
         let mut builder = tar::Builder::new(Vec::new());
         append_tar_file(&mut builder, "control", control_text.as_bytes(), 0o644);
         // Extra metadata that the converter should ignore (and not crash on).
         append_tar_file(&mut builder, "md5sums", b"deadbeef  usr/bin/hello\n", 0o644);
+        for (name, body) in scripts {
+            append_tar_file(&mut builder, name, body, 0o755);
+        }
         builder.into_inner().unwrap()
     };
 
@@ -272,4 +283,123 @@ fn unmapped_hard_dependency_fails_by_default_and_is_allowed_with_flag() {
 
     let info = run_tool("pacman", &["-Qip", out_path.to_str().unwrap()]);
     assert!(info.contains("Depends On      : libunknown>=1.0"), "{info}");
+}
+
+#[test]
+fn converts_maintainer_scripts_into_arch_install_script() {
+    let tmp = tempfile::tempdir().unwrap();
+    let deb_path = tmp.path().join("scripted.deb");
+    let out_path = tmp.path().join("scripted.pkg.tar.zst");
+
+    let preinst = b"#!/bin/sh\ncase \"$1\" in\n  install) echo \"preinst install\" ;;\n  upgrade) echo \"preinst upgrade old=$2\" ;;\nesac\n";
+    let postinst = b"#!/bin/bash\ncase \"$1\" in\n  configure) echo \"postinst configure old=${2:-none}\" ;;\nesac\n";
+    // `exit 0` must only leave the child shell, not abort pacman's script or
+    // skip later hooks combined into the same function.
+    let prerm = b"#!/bin/sh\necho \"prerm $1 $2\"\nexit 0\n";
+    let postrm = b"#!/bin/sh\necho \"postrm $1 $2\"\n";
+    fs::write(
+        &deb_path,
+        build_deb_with_scripts(
+            SAMPLE_CONTROL,
+            &build_data_tar(),
+            &[
+                ("preinst", preinst),
+                ("postinst", postinst),
+                ("prerm", prerm),
+                ("postrm", postrm),
+            ],
+        ),
+    )
+    .unwrap();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_pkgconv"))
+        .arg("convert")
+        .arg(&deb_path)
+        .arg("-o")
+        .arg(&out_path)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "pkgconv failed\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(
+        stdout.contains("maintainer scripts were translated"),
+        "{stdout}"
+    );
+
+    let info = run_tool("pacman", &["-Qip", out_path.to_str().unwrap()]);
+    assert!(info.contains("Install Script  : Yes"), "{info}");
+
+    let listing = run_tool("bsdtar", &["-tf", out_path.to_str().unwrap()]);
+    assert!(listing.lines().any(|line| line == ".INSTALL"), "{listing}");
+
+    // Extract `.INSTALL` and exercise the generated Arch lifecycle functions
+    // to confirm Debian actions/arguments are passed correctly.
+    let install = Command::new("bsdtar")
+        .args(["-xOf"])
+        .arg(&out_path)
+        .arg(".INSTALL")
+        .output()
+        .unwrap();
+    assert!(install.status.success());
+    let install_path = tmp.path().join("INSTALL");
+    fs::write(&install_path, &install.stdout).unwrap();
+
+    let run_function = |call: &str| -> String {
+        let script = format!(
+            ". '{}'; {}",
+            install_path.to_str().unwrap().replace('\'', "'\\''"),
+            call
+        );
+        run_tool("bash", &["-c", &script])
+    };
+
+    assert_eq!(run_function("pre_install 1.0"), "preinst install\n");
+    assert_eq!(
+        run_function("post_install 1.0"),
+        "postinst configure old=none\n"
+    );
+    assert_eq!(
+        run_function("pre_upgrade 2.0 1.0"),
+        "prerm upgrade 2.0\npreinst upgrade old=1.0\n"
+    );
+    assert_eq!(
+        run_function("post_upgrade 2.0 1.0"),
+        "postrm upgrade 2.0\npostinst configure old=1.0\n"
+    );
+    assert_eq!(run_function("pre_remove 1.0"), "prerm remove \n");
+    assert_eq!(run_function("post_remove 1.0"), "postrm remove \n");
+}
+
+#[test]
+fn rejects_debconf_config_script() {
+    let tmp = tempfile::tempdir().unwrap();
+    let deb_path = tmp.path().join("config-script.deb");
+    let out_path = tmp.path().join("config-script.pkg.tar.zst");
+
+    fs::write(
+        &deb_path,
+        build_deb_with_scripts(
+            SAMPLE_CONTROL,
+            &build_data_tar(),
+            &[("config", b"#!/bin/sh\nexit 0\n")],
+        ),
+    )
+    .unwrap();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_pkgconv"))
+        .arg("convert")
+        .arg(&deb_path)
+        .arg("-o")
+        .arg(&out_path)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "conversion should fail");
+    assert!(stderr.contains("debconf `config`"), "{stderr}");
+    assert!(stderr.contains("no Arch equivalent"), "{stderr}");
+    assert!(!out_path.exists());
 }
