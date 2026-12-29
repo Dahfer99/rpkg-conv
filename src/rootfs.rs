@@ -1436,16 +1436,7 @@ mod tests {
     #[test]
     fn rejects_cpio_path_traversal_and_absolute_paths() {
         for bad_name in ["../escape", "/etc/passwd"] {
-            let archive = finish_cpio(cpio_raw_entry(
-                1,
-                0o100644,
-                1,
-                0,
-                0,
-                0,
-                bad_name,
-                b"bad",
-            ));
+            let archive = finish_cpio(cpio_raw_entry(1, 0o100644, 1, 0, 0, 0, bad_name, b"bad"));
             let tmp = tempfile::tempdir().unwrap();
             let err = format!("{:#}", unpack_rpm_cpio(&archive, tmp.path()).unwrap_err());
             assert!(
@@ -1473,16 +1464,7 @@ mod tests {
         assert!(!tmp.path().join("usr/link").exists());
 
         // FIFO entry type is unsupported.
-        let archive = finish_cpio(cpio_raw_entry(
-            1,
-            0o010644,
-            1,
-            0,
-            0,
-            0,
-            "fifo",
-            b"",
-        ));
+        let archive = finish_cpio(cpio_raw_entry(1, 0o010644, 1, 0, 0, 0, "fifo", b""));
         let tmp = tempfile::tempdir().unwrap();
         let err = unpack_rpm_cpio(&archive, tmp.path())
             .unwrap_err()
@@ -1500,16 +1482,7 @@ mod tests {
         assert!(err.contains("TRAILER!!!"), "{err}");
 
         let mut archive = cpio_raw_entry(1, 0o100644, 1, 0, 0, 0, "same", b"one");
-        archive.extend_from_slice(&cpio_raw_entry(
-            2,
-            0o100644,
-            1,
-            0,
-            0,
-            0,
-            "same",
-            b"two",
-        ));
+        archive.extend_from_slice(&cpio_raw_entry(2, 0o100644, 1, 0, 0, 0, "same", b"two"));
         let archive = finish_cpio(archive);
         let tmp = tempfile::tempdir().unwrap();
         let err = unpack_rpm_cpio(&archive, tmp.path())

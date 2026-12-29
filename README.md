@@ -1,11 +1,10 @@
 # pkgconv
 
-A small Rust tool to convert Linux packages. It currently supports both
-directions between Debian `.deb` and Arch `.pkg.tar.zst` packages:
+A small Rust tool to convert Linux packages in all six cross-format
+directions between `.deb`, Arch `.pkg.tar.*`, and scriptless `.rpm`:
 
 ```text
-input.deb              -> [reader] -> IR + rootfs/ -> [nFPM writer] -> output.pkg.tar.zst
-input.pkg.tar.zst      -> [reader] -> IR + rootfs/ -> [native .deb writer] -> output.deb
+input -> [reader] -> IR + rootfs/ -> [writer: native .deb | nFPM Arch/RPM] -> output
 ```
 
 - `.deb -> Arch`: shell maintainer scripts (`preinst`, `postinst`, `prerm`,
@@ -15,12 +14,18 @@ input.pkg.tar.zst      -> [reader] -> IR + rootfs/ -> [native .deb writer] -> ou
   file and the payload is packed into `data.tar.gz`. Arch packages containing a
   `.INSTALL` maintainer script are currently rejected (not translated yet).
 
+- `.rpm` input: metadata comes from `rpm -qp --json`, the payload from
+  `rpm2cpio`. Packages with any scriptlet or trigger are rejected.
+- `.rpm` output: built with nFPM; input with lifecycle scripts is rejected.
+
 ## Requirements
 
 - Rust toolchain (edition 2024)
-- For `.deb -> Arch`: [`nfpm`](https://nfpm.goreleaser.com) in `PATH` (tested
+- For `.rpm` input: `rpm` with `--json` support (tested with 6.0.2) and `rpm2cpio`
+- For Arch or `.rpm` output: [`nfpm`](https://nfpm.goreleaser.com) in `PATH` (tested
   with nFPM 2.49.2)
 - For the integration tests:
+  - RPM: `rpm`, `rpm2cpio`, `cpio`, plus the tools below
   - `.deb -> Arch`: `pacman` and `bsdtar`
   - `Arch -> .deb`: `dpkg-deb` and `dpkg`
 - The native `Arch -> .deb` writer itself needs no external packager.
@@ -32,10 +37,12 @@ cargo build --release
 
 pkgconv convert path/to/app.deb -o path/to/app.pkg.tar.zst
 pkgconv convert path/to/app.pkg.tar.zst -o path/to/app.deb
+pkgconv convert path/to/app.rpm -o path/to/app.pkg.tar.zst
+pkgconv convert path/to/app.deb -o path/to/app.rpm
 ```
 
 The input format is detected from container magic bytes; the output format is
-selected by the output file extension (`.deb` or `.pkg.tar.zst` /
+selected by the output file extension (`.deb`, `.rpm`, or `.pkg.tar.zst` /
 `.pkg.tar.xz` / `.pkg.tar.gz` / `.pkg.tar`).
 
 Options for `convert`:
@@ -43,7 +50,7 @@ Options for `convert`:
 | Option | Description |
 |---|---|
 | `-o, --output <FILE>` | Output package path (required) |
-| `--profile <NAME>` | Dependency-map source profile (default: `debian-bookworm` for `.deb` input, `archlinux` for Arch input) |
+| `--profile <NAME>` | Dependency-map source profile (default: `debian-bookworm` for `.deb` input, `archlinux` for Arch input, `fedora-40` for RPM input) |
 | `--allow-unmapped` | Keep unmapped hard dependency names unchanged instead of failing (still warns) |
 | `--dump-ir <FILE>` | Write the intermediate representation as JSON |
 | `--map <FILE>` | Use a custom dependency-map JSON file instead of the built-in one |
@@ -172,6 +179,7 @@ src/
   dependency.rs           shared dependency map (source profile -> capability -> target)
   formats/
     mod.rs
+    rpm/                  reader.rs, translate.rs, writer.rs (nFPM)
     deb/
       mod.rs
       archive.rs          .deb ar container reader
@@ -232,8 +240,16 @@ supply another file) has two sections:
 
 ## Current limitations
 
-- Supported directions: `.deb -> Arch` and `Arch -> .deb`. RPM and other
-  directions are not implemented.
+- RPM:
+  - Scriptlets, triggers, rich (boolean) dependencies, and setuid/setgid
+    files owned by non-root are rejected.
+  - File paths and library capabilities (`/bin/sh`, `libc.so.6()(64bit)`) are
+    not package names. As hard requirements they fail by default;
+    `--allow-unmapped` drops them with a warning. Most compiled RPMs need
+    this, so check the result's runtime dependencies yourself.
+  - `%config`, `%ghost`, file capabilities, and non-root ownership are not
+    preserved, and are listed under "Dropped".
+  - RPM output omits common system directories such as `/usr` and `/etc`.
 - `.deb -> Arch`:
   - Packages with a debconf `config` maintainer script are rejected (no Arch
     equivalent). Shell `preinst`/`postinst`/`prerm`/`postrm` scripts must be
@@ -275,7 +291,7 @@ supply another file) has two sections:
   - Only `x86_64`, `aarch64`, `i686`, and `any` architectures are supported.
   - `~` in versions is kept and warned about because Debian ordering may differ
     from pacman.
-- Both directions: the dependency map is intentionally small and incomplete;
+- All directions: the dependency map is intentionally small and incomplete;
   unknown hard dependencies fail unless mapped or `--allow-unmapped` is given.
 
 ## Tests
@@ -284,7 +300,7 @@ supply another file) has two sections:
 cargo test
 ```
 
-- 74 unit tests cover:
+- Unit tests cover (RPM: metadata, translation, cpio safety, writer):
   - `.deb` reader, control parser/script extraction, safe rootfs unpacking
     (including malicious paths/symlinks), version and dependency parsing,
     architecture mapping, dependency-map validation, IR translation (including
@@ -305,5 +321,6 @@ cargo test
     fixtures, run `pkgconv`, and inspect the produced `.deb` with `dpkg-deb`
     and `dpkg` (`--info`, `--contents`, `--extract`); also cover unmapped hard
     dependencies with/without `--allow-unmapped` and rejection of `.INSTALL`.
-- Total: 74 unit + 7 integration = **81 tests**.
+- `tests/rpm.rs` (7 tests): RPM conversions end to end.
+- Total: 104 unit + 14 integration = **118 tests**.
 - Integration tests require the tools listed under Requirements.

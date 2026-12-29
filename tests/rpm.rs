@@ -71,12 +71,7 @@ fn extract_rpm_payload(rpm_path: &Path, dest: &Path) {
         .stderr(Stdio::piped())
         .spawn()
         .expect("failed to run cpio");
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(&cpio_bytes)
-        .unwrap();
+    child.stdin.take().unwrap().write_all(&cpio_bytes).unwrap();
     let result = child.wait_with_output().unwrap();
     assert!(
         result.status.success(),
@@ -106,21 +101,16 @@ fn assert_rpm_payload(extract: &Path) {
 }
 
 /// Builds a scriptless RPM fixture with nFPM using Fedora-style dependencies.
-fn build_rpm_fixture(
-    tmp: &Path,
-    file_stem: &str,
-    depends: &[&str],
-    scripted: bool,
-) -> PathBuf {
+fn build_rpm_fixture(tmp: &Path, file_stem: &str, depends: &[&str], scripted: bool) -> PathBuf {
     let root = tmp.join(format!("{file_stem}-root"));
     fs::create_dir_all(root.join("usr/bin")).unwrap();
     fs::create_dir_all(root.join("usr/share/doc/hello")).unwrap();
-    fs::write(
+    fs::write(root.join("usr/bin/hello"), b"#!/bin/sh\necho hello\n").unwrap();
+    fs::set_permissions(
         root.join("usr/bin/hello"),
-        b"#!/bin/sh\necho hello\n",
+        fs::Permissions::from_mode(0o755),
     )
     .unwrap();
-    fs::set_permissions(root.join("usr/bin/hello"), fs::Permissions::from_mode(0o755)).unwrap();
     fs::write(root.join("usr/share/doc/hello/README"), b"Hello docs\n").unwrap();
 
     let mut config = serde_json::json!({
@@ -447,10 +437,7 @@ fn converts_rpm_to_deb_end_to_end() {
         info.contains("Maintainer: Ada Lovelace <ada@example.com>"),
         "{info}"
     );
-    assert!(
-        info.contains("Depends: libc6 (>= 2.34), zlib1g"),
-        "{info}"
-    );
+    assert!(info.contains("Depends: libc6 (>= 2.34), zlib1g"), "{info}");
     assert!(info.contains("Recommends: zlib1g"), "{info}");
     assert!(info.contains("Suggests: python3"), "{info}");
     assert!(info.contains("Conflicts: old-hello"), "{info}");
@@ -525,10 +512,7 @@ fn converts_rpm_to_arch_end_to_end() {
 
     assert!(stdout.contains("glibc -> glibc"), "{stdout}");
     assert!(stdout.contains("zlib-ng-compat -> zlib"), "{stdout}");
-    assert!(
-        stdout.contains("Recommends: zlib-ng-compat"),
-        "{stdout}"
-    );
+    assert!(stdout.contains("Recommends: zlib-ng-compat"), "{stdout}");
     assert!(stdout.contains("Suggests: python3"), "{stdout}");
 
     let info = run_tool("pacman", &["-Qip", out_path.to_str().unwrap()]);
@@ -539,7 +523,10 @@ fn converts_rpm_to_arch_end_to_end() {
         info.contains("Depends On      : glibc>=2.34  zlib"),
         "{info}"
     );
-    assert!(info.contains("Provides        : hello-virtual=2.3.4"), "{info}");
+    assert!(
+        info.contains("Provides        : hello-virtual=2.3.4"),
+        "{info}"
+    );
     assert!(info.contains("Conflicts With  : old-hello"), "{info}");
     assert!(info.contains("Replaces        : old-hello"), "{info}");
     assert!(info.contains("Optional Deps   : None"), "{info}");
@@ -691,7 +678,10 @@ fn converts_deb_to_rpm_end_to_end() {
         qip.contains("Packager    : Ada Lovelace <ada@example.com>"),
         "{qip}"
     );
-    assert!(qip.contains("URL         : https://example.com/hello"), "{qip}");
+    assert!(
+        qip.contains("URL         : https://example.com/hello"),
+        "{qip}"
+    );
     assert!(qip.contains("Summary     : Greeting program"), "{qip}");
     assert!(
         qip.contains("A small self-contained test package."),
@@ -704,7 +694,10 @@ fn converts_deb_to_rpm_end_to_end() {
     assert!(!requires.contains("libc6"), "{requires}");
     assert!(!requires.contains("zlib1g"), "{requires}");
 
-    let recommends = run_rpm(&rpm_db, &["-qp", "--recommends", out_path.to_str().unwrap()]);
+    let recommends = run_rpm(
+        &rpm_db,
+        &["-qp", "--recommends", out_path.to_str().unwrap()],
+    );
     assert_eq!(recommends.trim(), "gtk3");
     let suggests = run_rpm(&rpm_db, &["-qp", "--suggests", out_path.to_str().unwrap()]);
     assert_eq!(suggests.trim(), "xz-libs");
@@ -718,10 +711,7 @@ fn converts_deb_to_rpm_end_to_end() {
     let files = run_rpm(&rpm_db, &["-qlp", out_path.to_str().unwrap()]);
     assert!(files.contains("/usr/bin/hello"), "{files}");
     assert!(files.contains("/usr/bin/hi"), "{files}");
-    assert!(
-        files.contains("/usr/share/doc/hello/README"),
-        "{files}"
-    );
+    assert!(files.contains("/usr/share/doc/hello/README"), "{files}");
 
     let extracted = tmp.path().join("rpm-extracted");
     fs::create_dir_all(&extracted).unwrap();
@@ -821,10 +811,7 @@ fn converts_arch_to_rpm_end_to_end() {
     let suggests = run_rpm(&rpm_db, &["-qp", "--suggests", out_path.to_str().unwrap()]);
     assert_eq!(suggests.trim(), "python");
     let provides = run_rpm(&rpm_db, &["-qp", "--provides", out_path.to_str().unwrap()]);
-    assert!(
-        provides.contains("hello-virtual = 2.3.4"),
-        "{provides}"
-    );
+    assert!(provides.contains("hello-virtual = 2.3.4"), "{provides}");
     let conflicts = run_rpm(&rpm_db, &["-qp", "--conflicts", out_path.to_str().unwrap()]);
     assert!(conflicts.contains("old-hello"), "{conflicts}");
     let obsoletes = run_rpm(&rpm_db, &["-qp", "--obsoletes", out_path.to_str().unwrap()]);

@@ -66,6 +66,8 @@ pub struct RpmMetadata {
     pub recommends: Vec<RpmRelation>,
     /// Weak suggestions (`Suggests`).
     pub suggests: Vec<RpmRelation>,
+    /// Per-file header metadata that conversion cannot preserve.
+    pub unpreserved: Vec<String>,
 }
 
 /// RPM metadata plus the uncompressed cpio payload.
@@ -162,6 +164,7 @@ pub fn parse_rpm_json(json: &str) -> Result<RpmMetadata> {
     let arch = required_string(object, "Arch")?;
 
     Ok(RpmMetadata {
+        unpreserved: unpreserved_file_metadata(object)?,
         name,
         epoch: optional_u32(object, "Epoch")?,
         version,
@@ -216,6 +219,58 @@ pub fn parse_rpm_json(json: &str) -> Result<RpmMetadata> {
             "Suggests",
         )?,
     })
+}
+
+/// Lists per-file attributes that live only in the RPM header, so they would
+/// otherwise disappear without a trace.
+fn unpreserved_file_metadata(object: &serde_json::Map<String, Value>) -> Result<Vec<String>> {
+    const CONFIG: u32 = 1 << 0;
+    const GHOST: u32 = 1 << 6;
+
+    let dirs = string_list(object, "Dirnames");
+    let indexes = u32_list(object, "Dirindexes")?;
+    let flags = u32_list(object, "Fileflags")?;
+    let modes = u32_list(object, "Filemodes")?;
+    let users = string_list(object, "Fileusername");
+    let groups = string_list(object, "Filegroupname");
+    // Not `string_list`: most entries are empty and positions must stay aligned.
+    let caps = string_list(object, "Filecaps");
+
+    let mut notes = Vec::new();
+    for (i, base) in string_list(object, "Basenames").iter().enumerate() {
+        let dir = indexes
+            .get(i)
+            .and_then(|&d| dirs.get(d as usize))
+            .map_or("", String::as_str);
+        let path = format!("{dir}{base}");
+        let flag = flags.get(i).copied().unwrap_or(0);
+        if flag & GHOST != 0 {
+            notes.push(format!("{path}: %ghost file (not part of the payload)"));
+            continue;
+        }
+        if flag & CONFIG != 0 {
+            notes.push(format!(
+                "{path}: %config flag (upgrades may overwrite local edits)"
+            ));
+        }
+        let user = users.get(i).map_or("root", String::as_str);
+        let group = groups.get(i).map_or("root", String::as_str);
+        let mode = modes.get(i).copied().unwrap_or(0);
+        // Outputs may assign these files to root, which would turn a
+        // setuid-daemon program into a setuid-root one.
+        if (mode & 0o4000 != 0 && user != "root") || (mode & 0o2000 != 0 && group != "root") {
+            bail!("{path} is setuid/setgid for non-root {user}:{group}; refusing to convert");
+        }
+        if user != "root" || group != "root" {
+            notes.push(format!(
+                "{path}: ownership {user}:{group} (names are not carried over; check the result)"
+            ));
+        }
+        if let Some(cap) = caps.get(i).filter(|c| !c.is_empty()) {
+            notes.push(format!("{path}: file capability {cap}"));
+        }
+    }
+    Ok(notes)
 }
 
 /// RPM scriptlet tags (normalized to lowercase ASCII letters/digits) whose
@@ -491,6 +546,35 @@ mod tests {
         assert_eq!(metadata.url, None);
         assert!(metadata.requires.is_empty());
         assert!(metadata.provides.is_empty());
+    }
+
+    #[test]
+    fn reports_file_metadata_that_cannot_be_preserved() {
+        let json = r#"{
+            "Name": "own", "Version": "1", "Release": "1", "Arch": "noarch",
+            "Dirnames": ["/etc/", "/usr/bin/"], "Dirindexes": [0, 1],
+            "Basenames": ["own.conf", "own"], "Fileflags": [17, 0],
+            "Fileusername": ["root", "daemon"], "Filegroupname": ["root", "daemon"],
+            "Filecaps": ["", "cap_net_raw=ep"]
+        }"#;
+        let notes = parse_rpm_json(json).unwrap().unpreserved.join("\n");
+        assert!(notes.contains("/etc/own.conf: %config"), "{notes}");
+        assert!(
+            notes.contains("/usr/bin/own: ownership daemon:daemon"),
+            "{notes}"
+        );
+        assert!(notes.contains("/usr/bin/own: file capability"), "{notes}");
+    }
+
+    #[test]
+    fn rejects_non_root_setuid_files() {
+        let json = r#"{
+            "Name": "own", "Version": "1", "Release": "1", "Arch": "noarch",
+            "Dirnames": "/usr/bin/", "Dirindexes": 0, "Basenames": "own",
+            "Filemodes": 35309, "Fileusername": "daemon", "Filegroupname": "daemon"
+        }"#;
+        let err = parse_rpm_json(json).unwrap_err().to_string();
+        assert!(err.contains("refusing"), "{err}");
     }
 
     #[test]

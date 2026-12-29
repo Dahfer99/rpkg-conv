@@ -174,6 +174,8 @@ pub fn translate_rpm(
         ));
     }
 
+    dropped.extend(metadata.unpreserved.iter().cloned());
+
     let report = ConversionReport {
         warnings: warnings.into_iter().collect(),
         dropped,
@@ -352,6 +354,17 @@ fn translate_rpm_relations(
             warnings,
             unmapped_hard,
         );
+        // File paths and `lib.so()(64bit)`-style capabilities are not package
+        // names; writing them would produce a broken target package. A strict
+        // relation without `--allow-unmapped` already fails as unmapped.
+        if !is_package_name(&dependency.name) && (!strict || options.allow_unmapped) {
+            let kept = format!("unmapped RPM package name {name:?} in {field_name}");
+            warnings.retain(|warning| !warning.starts_with(&kept));
+            warnings.insert(format!(
+                "dropped {field_name} {name:?}: not expressible as a package name"
+            ));
+            continue;
+        }
         if let Some(constraint) = &dependency.constraint
             && constraint.version.raw.contains('~')
         {
@@ -367,6 +380,14 @@ fn translate_rpm_relations(
         });
     }
     Ok(groups)
+}
+
+/// Returns true when `name` is usable as a package name in all target formats.
+fn is_package_name(name: &str) -> bool {
+    name.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "+-._".contains(c))
 }
 
 /// Returns true for RPM-internal requirements that are not package deps.
@@ -870,6 +891,24 @@ mod tests {
                 .iter()
                 .any(|w| w.contains("1.0~rc1") && w.contains("contains '~'"))
         );
+    }
+
+    #[test]
+    fn never_emits_capabilities_as_package_names() {
+        let mut metadata = sample_metadata();
+        metadata.requires = ["/bin/sh", "libc.so.6()(64bit)"]
+            .map(|name| RpmRelation {
+                name: name.to_string(),
+                flags: 0,
+                version: String::new(),
+            })
+            .to_vec();
+        let options = TranslateOptions {
+            allow_unmapped: true,
+        };
+        let ir = translate_rpm(&metadata, sample_manifest(), &test_map(), &options).unwrap();
+        assert!(ir.relations.depends.is_empty());
+        assert!(ir.report.warnings.iter().any(|w| w.contains("/bin/sh")));
     }
 
     #[test]

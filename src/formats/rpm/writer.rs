@@ -138,6 +138,28 @@ pub fn write_rpm_package(ir: &PackageIR, rootfs: &Path, output: &Path) -> Result
     Ok(notes)
 }
 
+fn is_system_dir(path: &str) -> bool {
+    matches!(
+        path.trim_end_matches('/'),
+        "etc"
+            | "opt"
+            | "usr"
+            | "usr/bin"
+            | "usr/sbin"
+            | "usr/lib"
+            | "usr/lib64"
+            | "usr/include"
+            | "usr/libexec"
+            | "usr/share"
+            | "usr/share/applications"
+            | "usr/share/doc"
+            | "usr/share/man"
+            | "usr/share/man/man1"
+            | "var"
+            | "var/lib"
+    )
+}
+
 /// Converts the IR into the serde-serializable nFPM config.
 /// Kept separate from process execution so it can be unit-tested.
 fn build_config(ir: &PackageIR, rootfs: &Path) -> Result<(NfpmConfig, Vec<String>)> {
@@ -196,6 +218,11 @@ fn build_config(ir: &PackageIR, rootfs: &Path) -> Result<(NfpmConfig, Vec<String
 
     let mut contents = Vec::with_capacity(ir.files.len());
     for entry in &ir.files {
+        // Fedora's `filesystem` package owns these; claiming them too can make
+        // the install fail with a file conflict.
+        if entry.kind == EntryKind::Directory && is_system_dir(&entry.path) {
+            continue;
+        }
         contents.push(make_content(entry, rootfs, &mut notes)?);
     }
 
