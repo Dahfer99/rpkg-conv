@@ -191,6 +191,7 @@ pub fn translate_deb(
         homepage: control.homepage.clone(),
         section: control.section.clone(),
         priority: control.priority.clone(),
+        license: None,
         relations,
         scripts,
         files: manifest,

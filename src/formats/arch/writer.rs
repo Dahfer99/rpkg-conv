@@ -44,6 +44,8 @@ struct NfpmConfig {
     section: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     priority: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    license: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     depends: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -258,6 +260,7 @@ fn build_config(
         homepage: ir.homepage.clone(),
         section: ir.section.clone(),
         priority: ir.priority.clone(),
+        license: ir.license.clone(),
         depends,
         provides,
         conflicts,
@@ -549,6 +552,7 @@ mod tests {
             homepage: Some("https://example.com".to_string()),
             section: Some("utils".to_string()),
             priority: Some("optional".to_string()),
+            license: None,
             relations: PackageRelations {
                 depends: vec![DependencyGroup {
                     alternatives: vec![Dependency {

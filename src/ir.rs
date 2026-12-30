@@ -31,6 +31,9 @@ pub struct PackageIR {
     pub section: Option<String>,
     /// Archive priority, e.g. `optional`.
     pub priority: Option<String>,
+    /// License identifier/expression (e.g. `MIT`, `GPL-3.0-or-later`), if present.
+    #[serde(default)]
+    pub license: Option<String>,
     /// Dependencies and other package relationships.
     pub relations: PackageRelations,
     /// Lifecycle scripts modeled as events.

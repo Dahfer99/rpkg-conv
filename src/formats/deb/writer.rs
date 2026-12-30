@@ -28,10 +28,16 @@ use crate::rootfs::{EntryKind, ManifestEntry};
 /// Returns notes about things that could not be represented faithfully and
 /// should be added to the conversion report.
 pub fn write_deb_package(ir: &PackageIR, rootfs: &Path, output: &Path) -> Result<Vec<String>> {
+    let mut notes = Vec::new();
+    if let Some(license) = &ir.license {
+        notes.push(format!(
+            "License: {license} (no standard Debian control field; not emitted)"
+        ));
+    }
     let bytes = build_deb_bytes(ir, rootfs)?;
     fs::write(output, bytes)
         .with_context(|| format!("failed to write output package {}", output.display()))?;
-    Ok(Vec::new())
+    Ok(notes)
 }
 
 /// Builds the full `.deb` archive in memory (separated for unit tests).
@@ -47,7 +53,9 @@ fn build_deb_bytes(ir: &PackageIR, rootfs: &Path) -> Result<Vec<u8>> {
     }
     config_files.sort();
     config_files.dedup();
-    let control_tar = build_control_tar(package_mtime(ir), &control, &scripts, &config_files)?;
+    let md5sums = build_md5sums(ir, rootfs)?;
+    let control_tar =
+        build_control_tar(package_mtime(ir), &control, &scripts, &config_files, &md5sums)?;
     let data_tar = build_data_tar(ir, rootfs)?;
 
     let control_gz = gzip_bytes(&control_tar).context("failed to gzip control tarball")?;
@@ -219,6 +227,18 @@ fn build_control_file(ir: &PackageIR) -> Result<String> {
     if let Some(priority) = &ir.priority {
         push_field(&mut out, "Priority", priority)?;
     }
+    let total_bytes: u64 = ir
+        .files
+        .iter()
+        .filter(|entry| entry.kind == EntryKind::File)
+        .map(|entry| entry.size)
+        .sum();
+    let installed_kib = if total_bytes == 0 {
+        0
+    } else {
+        total_bytes.div_ceil(1024)
+    };
+    push_field(&mut out, "Installed-Size", &installed_kib.to_string())?;
     if let Some(homepage) = &ir.homepage {
         push_field(&mut out, "Homepage", homepage)?;
     }
@@ -348,16 +368,20 @@ fn package_mtime(ir: &PackageIR) -> u64 {
     ir.files.iter().map(|entry| entry.mtime).max().unwrap_or(0)
 }
 
-/// Builds `control.tar` containing `control`, optional maintainer scripts, and
-/// optional `conffiles`.
+/// Builds `control.tar` containing `control`, optional `md5sums`, optional
+/// `conffiles`, and optional maintainer scripts.
 fn build_control_tar(
     mtime: u64,
     control: &str,
     scripts: &[(&'static str, String)],
     config_files: &[String],
+    md5sums: &str,
 ) -> Result<Vec<u8>> {
     let mut builder = tar::Builder::new(Vec::new());
     append_control_entry(&mut builder, "control", control.as_bytes(), 0o644, mtime)?;
+    if !md5sums.is_empty() {
+        append_control_entry(&mut builder, "md5sums", md5sums.as_bytes(), 0o644, mtime)?;
+    }
     if !config_files.is_empty() {
         let body = format!("{}\n", config_files.join("\n"));
         append_control_entry(&mut builder, "conffiles", body.as_bytes(), 0o644, mtime)?;
@@ -368,6 +392,85 @@ fn build_control_tar(
     builder
         .into_inner()
         .context("failed to finish control tarball")
+}
+
+/// Computes `md5sums` entries (`<32-hex>  <path>\n`) for all regular files.
+fn build_md5sums(ir: &PackageIR, rootfs: &Path) -> Result<String> {
+    let mut out = String::new();
+    for entry in &ir.files {
+        if entry.kind != EntryKind::File {
+            continue;
+        }
+        let path = rootfs.join(&entry.path);
+        let bytes = fs::read(&path)
+            .with_context(|| format!("failed to read rootfs file {} for md5sums", path.display()))?;
+        let digest = md5_hex(&bytes);
+        out.push_str(&format!("{digest}  {}\n", entry.path));
+    }
+    Ok(out)
+}
+
+/// Minimal pure-Rust MD5 (RFC 1321) returning lowercase hex.
+fn md5_hex(input: &[u8]) -> String {
+    const S: [u32; 64] = [
+        7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 5, 9, 14, 20, 5, 9, 14, 20, 5,
+        9, 14, 20, 5, 9, 14, 20, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 6, 10,
+        15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
+    ];
+    const K: [u32; 64] = [
+        0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee, 0xf57c0faf, 0x4787c62a, 0xa8304613,
+        0xfd469501, 0x698098d8, 0x8b44f7af, 0xffff5bb1, 0x895cd7be, 0x6b901122, 0xfd987193,
+        0xa679438e, 0x49b40821, 0xf61e2562, 0xc040b340, 0x265e5a51, 0xe9b6c7aa, 0xd62f105d,
+        0x02441453, 0xd8a1e681, 0xe7d3fbc8, 0x21e1cde6, 0xc33707d6, 0xf4d50d87, 0x455a14ed,
+        0xa9e3e905, 0xfcefa3f8, 0x676f02d9, 0x8d2a4c8a, 0xfffa3942, 0x8771f681, 0x6d9d6122,
+        0xfde5380c, 0xa4beea44, 0x4bdecfa9, 0xf6bb4b60, 0xbebfbc70, 0x289b7ec6, 0xeaa127fa,
+        0xd4ef3085, 0x04881d05, 0xd9d4d039, 0xe6db99e5, 0x1fa27cf8, 0xc4ac5665, 0xf4292244,
+        0x432aff97, 0xab9423a7, 0xfc93a039, 0x655b59c3, 0x8f0ccc92, 0xffeff47d, 0x85845dd1,
+        0x6fa87e4f, 0xfe2ce6e0, 0xa3014314, 0x4e0811a1, 0xf7537e82, 0xbd3af235, 0x2ad7d2bb,
+        0xeb86d391,
+    ];
+
+    let mut data = input.to_vec();
+    let bit_len = (input.len() as u64) * 8;
+    data.push(0x80);
+    while (data.len() % 64) != 56 {
+        data.push(0);
+    }
+    data.extend_from_slice(&bit_len.to_le_bytes());
+
+    let (mut a0, mut b0, mut c0, mut d0) = (0x67452301u32, 0xefcdab89u32, 0x98badcfeu32, 0x10325476u32);
+    for chunk in data.chunks_exact(64) {
+        let mut m = [0u32; 16];
+        for (i, word) in m.iter_mut().enumerate() {
+            *word = u32::from_le_bytes(chunk[i * 4..i * 4 + 4].try_into().unwrap());
+        }
+        let (mut a, mut b, mut c, mut d) = (a0, b0, c0, d0);
+        for i in 0..64 {
+            let (f, g) = match i {
+                0..=15 => ((b & c) | (!b & d), i),
+                16..=31 => ((d & b) | (!d & c), (5 * i + 1) % 16),
+                32..=47 => (b ^ c ^ d, (3 * i + 5) % 16),
+                _ => (c ^ (b | !d), (7 * i) % 16),
+            };
+            let temp = d;
+            d = c;
+            c = b;
+            let sum = a.wrapping_add(f).wrapping_add(K[i]).wrapping_add(m[g]);
+            b = b.wrapping_add(sum.rotate_left(S[i]));
+            a = temp;
+        }
+        a0 = a0.wrapping_add(a);
+        b0 = b0.wrapping_add(b);
+        c0 = c0.wrapping_add(c);
+        d0 = d0.wrapping_add(d);
+    }
+    let mut out = String::with_capacity(32);
+    for word in [a0, b0, c0, d0] {
+        for byte in word.to_le_bytes() {
+            out.push_str(&format!("{byte:02x}"));
+        }
+    }
+    out
 }
 
 fn append_control_entry(
@@ -547,6 +650,7 @@ mod tests {
             homepage: Some("https://example.com/hello".to_string()),
             section: Some("utils".to_string()),
             priority: Some("optional".to_string()),
+            license: None,
             relations: PackageRelations {
                 depends: vec![
                     DependencyGroup {
@@ -800,6 +904,9 @@ mod tests {
         assert!(control.contains("Provides: hello-virtual\n"), "{control}");
         assert!(control.contains("Conflicts: old-hello\n"), "{control}");
         assert!(control.contains("Replaces: old-hello\n"), "{control}");
+        assert!(control.contains("Installed-Size: 1\n"), "{control}");
+        assert_eq!(md5_hex(b""), "d41d8cd98f00b204e9800998ecf8427e");
+        assert_eq!(md5_hex(b"abc"), "900150983cd24fb0d6963f7d28e17f72");
         assert!(
             control.contains("Homepage: https://example.com/hello\n"),
             "{control}"

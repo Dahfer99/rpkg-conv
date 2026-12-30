@@ -163,11 +163,7 @@ pub fn translate_rpm(
         );
     }
 
-    if let Some(license) = &metadata.license {
-        dropped.push(format!(
-            "License: {license} (RPM metadata; not emitted by target writer)"
-        ));
-    }
+    let license = metadata.license.clone();
     if let Some(group) = &metadata.group {
         dropped.push(format!(
             "Group: {group} (RPM group metadata; not emitted by target writer)"
@@ -197,6 +193,7 @@ pub fn translate_rpm(
         homepage: metadata.url.clone(),
         section: None,
         priority: None,
+        license,
         relations,
         scripts,
         files: manifest,
@@ -991,12 +988,7 @@ mod tests {
                 }
             ]
         );
-        assert!(
-            ir.report
-                .dropped
-                .iter()
-                .any(|item| item == "License: MIT (RPM metadata; not emitted by target writer)")
-        );
+        assert_eq!(ir.license.as_deref(), Some("MIT"));
         assert!(
             ir.report
                 .dropped

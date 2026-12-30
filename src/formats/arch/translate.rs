@@ -133,12 +133,7 @@ pub fn translate_arch(
         );
     }
 
-    if !pkginfo.licenses.is_empty() {
-        dropped.push(format!(
-            "License: {} (Arch metadata; no standard Debian control field)",
-            pkginfo.licenses.join(", ")
-        ));
-    }
+    let license = (!pkginfo.licenses.is_empty()).then(|| pkginfo.licenses.join(", "));
     if !pkginfo.makedepends.is_empty() {
         dropped.push(format!(
             "makedepend: {} (build-time only; not emitted in .deb)",
@@ -182,6 +177,7 @@ pub fn translate_arch(
         homepage: pkginfo.url.clone(),
         section: None,
         priority: None,
+        license,
         relations,
         scripts,
         files: manifest,
@@ -911,13 +907,19 @@ mod tests {
                 .any(|w| w.contains("libunknown") && w.contains("optdepend"))
         );
         assert_eq!(ir.config_files, vec!["etc/hello.conf"]);
-        for prefix in ["License:", "makedepend:", "checkdepend:"] {
-            assert!(
-                ir.report.dropped.iter().any(|d| d.starts_with(prefix)),
-                "missing dropped entry {prefix:?} in {:?}",
-                ir.report.dropped
-            );
-        }
+        assert!(
+            ir.report
+                .dropped
+                .iter()
+                .any(|d| d.starts_with("makedepend:"))
+        );
+        assert!(
+            ir.report
+                .dropped
+                .iter()
+                .any(|d| d.starts_with("checkdepend:"))
+        );
+        assert_eq!(ir.license.as_deref(), Some("MIT"));
     }
 
     #[test]

@@ -40,6 +40,8 @@ struct NfpmConfig {
     description: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     homepage: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    license: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     depends: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -262,6 +264,7 @@ fn build_config(
         maintainer: ir.maintainer.clone(),
         description: ir.description.clone(),
         homepage: ir.homepage.clone(),
+        license: ir.license.clone(),
         depends,
         recommends,
         suggests,
@@ -690,6 +693,7 @@ mod tests {
             homepage: Some("https://example.com".to_string()),
             section: Some("utils".to_string()),
             priority: Some("optional".to_string()),
+            license: None,
             relations: PackageRelations {
                 pre_depends: vec![DependencyGroup {
                     alternatives: vec![Dependency {

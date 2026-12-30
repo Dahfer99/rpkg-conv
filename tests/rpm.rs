@@ -820,7 +820,6 @@ fn converts_arch_to_rpm_end_to_end() {
 
     assert!(stdout.contains("glibc -> glibc"), "{stdout}");
     assert!(stdout.contains("zlib -> zlib-ng-compat"), "{stdout}");
-    assert!(stdout.contains("License: MIT"), "{stdout}");
     assert!(stdout.contains("makedepend: rust"), "{stdout}");
 
     let ir: serde_json::Value =
@@ -848,6 +847,7 @@ fn converts_arch_to_rpm_end_to_end() {
     assert!(qip.contains("Release     : 5"), "{qip}");
     assert!(qip.contains("Architecture: x86_64"), "{qip}");
     assert!(qip.contains("Summary     : Greeting program"), "{qip}");
+    assert!(qip.contains("License     : MIT"), "{qip}");
 
     let requires = run_rpm(&rpm_db, &["-qp", "--requires", out_path.to_str().unwrap()]);
     assert!(requires.contains("glibc >= 2.34"), "{requires}");
