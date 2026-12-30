@@ -7,9 +7,10 @@
 //! [`crate::rootfs::unpack_rpm_cpio`], which applies the same path and link
 //! safety checks as the other payload unpackers.
 //!
-//! Milestone 3 supports scriptless RPM packages only: any RPM scriptlet tag
-//! (`%pre`, `%post`, `%preun`, `%postun`, transactions, triggers, file
-//! triggers, `%verifyscript`) is rejected with a clear error.
+//! Standard shell scriptlets (`%pre`, `%post`, `%preun`, `%postun`) are
+//! extracted as UTF-8 text (never executed during conversion). Advanced
+//! scriptlet/trigger tags (`%pretrans`, `%posttrans`, triggers, file triggers,
+//! `%verifyscript`) are still rejected with a clear error.
 #![allow(dead_code)] // Some helpers are used by tests / future steps.
 
 use std::path::Path;
@@ -27,6 +28,37 @@ pub struct RpmRelation {
     pub flags: u32,
     /// EVR version string, empty when the relation is unversioned.
     pub version: String,
+}
+
+/// Standard RPM lifecycle scriptlets and their optional `*prog` interpreters.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct RpmScripts {
+    /// `%pre` scriptlet body.
+    pub prein: Option<String>,
+    /// `%post` scriptlet body.
+    pub postin: Option<String>,
+    /// `%preun` scriptlet body.
+    pub preun: Option<String>,
+    /// `%postun` scriptlet body.
+    pub postun: Option<String>,
+    /// `%pre` interpreter (`Preinprog`), if specified.
+    pub prein_prog: Option<String>,
+    /// `%post` interpreter (`Postinprog`), if specified.
+    pub postin_prog: Option<String>,
+    /// `%preun` interpreter (`Preunprog`), if specified.
+    pub preun_prog: Option<String>,
+    /// `%postun` interpreter (`Postunprog`), if specified.
+    pub postun_prog: Option<String>,
+}
+
+impl RpmScripts {
+    /// Returns true when no standard scriptlets are present.
+    pub fn is_empty(&self) -> bool {
+        self.prein.is_none()
+            && self.postin.is_none()
+            && self.preun.is_none()
+            && self.postun.is_none()
+    }
 }
 
 /// Package metadata parsed from `rpm -qp --json`.
@@ -66,6 +98,8 @@ pub struct RpmMetadata {
     pub recommends: Vec<RpmRelation>,
     /// Weak suggestions (`Suggests`).
     pub suggests: Vec<RpmRelation>,
+    /// Standard lifecycle scriptlets (`%pre`, `%post`, `%preun`, `%postun`).
+    pub scripts: RpmScripts,
     /// Per-file header metadata that conversion cannot preserve.
     pub unpreserved: Vec<String>,
 }
@@ -156,14 +190,25 @@ pub fn parse_rpm_json(json: &str) -> Result<RpmMetadata> {
         _ => bail!("unexpected `rpm --json` output shape (expected one package object)"),
     };
 
-    reject_scriptlets(object)?;
+    reject_unsupported_scriptlets(object)?;
 
     let name = required_string(object, "Name")?;
     let version = required_string(object, "Version")?;
     let release = required_string(object, "Release")?;
     let arch = required_string(object, "Arch")?;
+    let scripts = RpmScripts {
+        prein: optional_string(object, "Prein"),
+        postin: optional_string(object, "Postin"),
+        preun: optional_string(object, "Preun"),
+        postun: optional_string(object, "Postun"),
+        prein_prog: optional_string(object, "Preinprog"),
+        postin_prog: optional_string(object, "Postinprog"),
+        preun_prog: optional_string(object, "Preunprog"),
+        postun_prog: optional_string(object, "Postunprog"),
+    };
 
     Ok(RpmMetadata {
+        scripts,
         unpreserved: unpreserved_file_metadata(object)?,
         name,
         epoch: optional_u32(object, "Epoch")?,
@@ -273,13 +318,9 @@ fn unpreserved_file_metadata(object: &serde_json::Map<String, Value>) -> Result<
     Ok(notes)
 }
 
-/// RPM scriptlet tags (normalized to lowercase ASCII letters/digits) whose
-/// presence means the package is not scriptless.
-const SCRIPT_TAGS: &[&str] = &[
-    "prein",
-    "postin",
-    "preun",
-    "postun",
+/// Unsupported RPM scriptlet/trigger tags (normalized to lowercase ASCII
+/// letters/digits). Standard `%pre`/`%post`/`%preun`/`%postun` are extracted.
+const UNSUPPORTED_SCRIPT_TAGS: &[&str] = &[
     "pretrans",
     "posttrans",
     "preuntrans",
@@ -288,10 +329,6 @@ const SCRIPT_TAGS: &[&str] = &[
     "triggerscripts",
     "filetriggerscripts",
     "transfiletriggerscripts",
-    "preinprog",
-    "postinprog",
-    "preunprog",
-    "postunprog",
     "pretransprog",
     "posttransprog",
     "preuntransprog",
@@ -302,8 +339,8 @@ const SCRIPT_TAGS: &[&str] = &[
     "transfiletriggerscriptprog",
 ];
 
-/// Rejects RPM packages that contain any scriptlet/trigger tag.
-fn reject_scriptlets(object: &serde_json::Map<String, Value>) -> Result<()> {
+/// Rejects RPM packages that contain unsupported advanced scriptlet/trigger tags.
+fn reject_unsupported_scriptlets(object: &serde_json::Map<String, Value>) -> Result<()> {
     let mut found: Vec<String> = Vec::new();
     for (key, value) in object {
         let normalized: String = key
@@ -311,7 +348,7 @@ fn reject_scriptlets(object: &serde_json::Map<String, Value>) -> Result<()> {
             .filter(|c| c.is_ascii_alphanumeric())
             .map(|c| c.to_ascii_lowercase())
             .collect();
-        if SCRIPT_TAGS.contains(&normalized.as_str()) && !json_value_is_empty(value) {
+        if UNSUPPORTED_SCRIPT_TAGS.contains(&normalized.as_str()) && !json_value_is_empty(value) {
             found.push(key.clone());
         }
     }
@@ -319,7 +356,7 @@ fn reject_scriptlets(object: &serde_json::Map<String, Value>) -> Result<()> {
         found.sort();
         bail!(
             "RPM package contains unsupported lifecycle scriptlet/trigger tag(s): {}. \
-             Only scriptless RPM packages are supported",
+             Only standard %pre/%post/%preun/%postun scriptlets are supported",
             found.join(", ")
         );
     }
@@ -585,10 +622,20 @@ mod tests {
     }
 
     #[test]
-    fn rejects_scriptlet_tags() {
+    fn extracts_standard_scriptlets_and_rejects_advanced_tags() {
+        let json = r#"{
+            "Name": "hello", "Version": "1.0", "Release": "1", "Arch": "x86_64",
+            "Prein": "echo pre\n", "Postin": "echo post\n", "Postinprog": "/bin/bash",
+            "Preun": "echo preun\n", "Postun": "echo postun\n"
+        }"#;
+        let metadata = parse_rpm_json(json).unwrap();
+        assert_eq!(metadata.scripts.prein.as_deref(), Some("echo pre\n"));
+        assert_eq!(metadata.scripts.postin.as_deref(), Some("echo post\n"));
+        assert_eq!(metadata.scripts.postin_prog.as_deref(), Some("/bin/bash"));
+        assert_eq!(metadata.scripts.preun.as_deref(), Some("echo preun\n"));
+        assert_eq!(metadata.scripts.postun.as_deref(), Some("echo postun\n"));
+
         for (key, value) in [
-            ("Postin", "#!/bin/sh\necho hi\n"),
-            ("Prein", "#!/bin/sh\n"),
             ("Posttrans", "echo trans\n"),
             ("TriggerScripts", "echo trigger\n"),
             ("VerifyScript", "echo verify\n"),

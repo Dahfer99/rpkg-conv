@@ -163,6 +163,7 @@ fn convert(
             let dependency_map = load_dependency_map(source_profile, target_profile, map_path)?;
             formats::arch::translate::translate_arch(
                 &package.pkginfo,
+                package.install_script.as_deref(),
                 manifest,
                 &dependency_map,
                 &options,

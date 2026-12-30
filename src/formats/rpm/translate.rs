@@ -17,10 +17,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use anyhow::{Context, Result, bail};
 
 use crate::dependency::{DependencyMap, TranslateOptions};
-use crate::formats::rpm::reader::{RpmMetadata, RpmRelation};
+use crate::formats::rpm::reader::{RpmMetadata, RpmRelation, RpmScripts};
 use crate::ir::{
-    ConversionReport, Dependency, DependencyGroup, MappedDependency, PackageIR, PackageRelations,
-    Version, VersionConstraint, VersionOp,
+    ConversionReport, Dependency, DependencyGroup, LifecycleEvent, LifecycleScript,
+    MappedDependency, PackageIR, PackageRelations, Version, VersionConstraint, VersionOp,
 };
 use crate::rootfs::ManifestEntry;
 
@@ -176,6 +176,8 @@ pub fn translate_rpm(
 
     dropped.extend(metadata.unpreserved.iter().cloned());
 
+    let scripts = translate_rpm_scripts(&metadata.scripts, &mut warnings)?;
+
     let report = ConversionReport {
         warnings: warnings.into_iter().collect(),
         dropped,
@@ -196,10 +198,175 @@ pub fn translate_rpm(
         section: None,
         priority: None,
         relations,
-        scripts: Vec::new(),
+        scripts,
         files: manifest,
         report,
     })
+}
+
+/// RPM-specific tools that may fail on non-RPM targets when run from scriptlets.
+const RPM_ONLY_TOOLS: &[&str] = &[
+    "rpm",
+    "dnf",
+    "yum",
+    "alternatives",
+    "update-alternatives",
+    "restorecon",
+    "semanage",
+    "ldconfig",
+];
+
+/// Translates standard RPM scriptlets (`%pre`, `%post`, `%preun`, `%postun`)
+/// into isolated IR [`LifecycleScript`] entries.
+fn translate_rpm_scripts(
+    scripts: &RpmScripts,
+    warnings: &mut BTreeSet<String>,
+) -> Result<Vec<LifecycleScript>> {
+    if scripts.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut out = Vec::new();
+    let mut combined_for_scan = String::new();
+
+    if let Some(body) = scripts.prein.as_deref() {
+        let shell = detect_rpm_interpreter("%pre", scripts.prein_prog.as_deref(), body)?;
+        combined_for_scan.push_str(body);
+        combined_for_scan.push('\n');
+        out.push(LifecycleScript {
+            event: LifecycleEvent::PreInstall,
+            body: wrap_rpm_scriptlet(shell, body, "1"),
+        });
+        out.push(LifecycleScript {
+            event: LifecycleEvent::PreUpgrade,
+            body: wrap_rpm_scriptlet(shell, body, "2"),
+        });
+    }
+    if let Some(body) = scripts.postin.as_deref() {
+        let shell = detect_rpm_interpreter("%post", scripts.postin_prog.as_deref(), body)?;
+        combined_for_scan.push_str(body);
+        combined_for_scan.push('\n');
+        out.push(LifecycleScript {
+            event: LifecycleEvent::PostInstall,
+            body: wrap_rpm_scriptlet(shell, body, "1"),
+        });
+        out.push(LifecycleScript {
+            event: LifecycleEvent::PostUpgrade,
+            body: wrap_rpm_scriptlet(shell, body, "2"),
+        });
+    }
+    if let Some(body) = scripts.preun.as_deref() {
+        let shell = detect_rpm_interpreter("%preun", scripts.preun_prog.as_deref(), body)?;
+        combined_for_scan.push_str(body);
+        combined_for_scan.push('\n');
+        out.push(LifecycleScript {
+            event: LifecycleEvent::PreRemove,
+            body: wrap_rpm_scriptlet(shell, body, "0"),
+        });
+    }
+    if let Some(body) = scripts.postun.as_deref() {
+        let shell = detect_rpm_interpreter("%postun", scripts.postun_prog.as_deref(), body)?;
+        combined_for_scan.push_str(body);
+        combined_for_scan.push('\n');
+        out.push(LifecycleScript {
+            event: LifecycleEvent::PostRemove,
+            body: wrap_rpm_scriptlet(shell, body, "0"),
+        });
+    }
+
+    warnings.insert(
+        "RPM scriptlets were wrapped to run in an isolated shell; review generated scripts \
+         because RPM and target install semantics differ"
+            .to_string(),
+    );
+
+    let mut found_tools = Vec::new();
+    for &tool in RPM_ONLY_TOOLS {
+        if script_mentions_word(&combined_for_scan, tool) {
+            found_tools.push(tool);
+        }
+    }
+    if !found_tools.is_empty() {
+        warnings.insert(format!(
+            "RPM scriptlets reference RPM/system-specific tool(s): {}; these may fail on the \
+             target distro",
+            found_tools.join(", ")
+        ));
+    }
+
+    Ok(out)
+}
+
+fn detect_rpm_interpreter(label: &str, prog: Option<&str>, body: &str) -> Result<&'static str> {
+    let raw_prog = prog.map(str::trim).filter(|p| !p.is_empty()).or_else(|| {
+        body.lines()
+            .next()
+            .and_then(|line| line.strip_prefix("#!"))
+            .map(str::trim)
+            .and_then(|line| line.split_whitespace().next())
+    });
+
+    match raw_prog {
+        None | Some("/bin/sh" | "/usr/bin/sh" | "sh" | "/bin/dash" | "/usr/bin/dash" | "dash") => {
+            Ok("/bin/sh")
+        }
+        Some("/bin/bash" | "/usr/bin/bash" | "bash") => Ok("/bin/bash"),
+        Some(other) => bail!(
+            "RPM {label} scriptlet uses unsupported interpreter {other:?} \
+             (supported: sh, dash, bash)"
+        ),
+    }
+}
+
+fn wrap_rpm_scriptlet(shell: &str, body: &str, count_arg: &str) -> String {
+    let delimiter = heredoc_delimiter(body);
+    let normalized = if body.ends_with('\n') {
+        body.to_string()
+    } else {
+        format!("{body}\n")
+    };
+    format!("{shell} -s -- {count_arg} <<'{delimiter}'\n{normalized}{delimiter}\n")
+}
+
+fn heredoc_delimiter(body: &str) -> String {
+    let base = "__PKGCONV_RPM_SCRIPT__";
+    if !body.lines().any(|line| line == base) {
+        return base.to_string();
+    }
+    let mut counter = 1u32;
+    loop {
+        let candidate = format!("{base}_{counter}");
+        if !body.lines().any(|line| line == candidate) {
+            return candidate;
+        }
+        counter += 1;
+    }
+}
+
+fn script_mentions_word(script: &str, word: &str) -> bool {
+    for raw_line in script.lines() {
+        let line = raw_line.trim_start();
+        if line.starts_with('#') {
+            continue;
+        }
+        for (start, _) in line.match_indices(word) {
+            let before_ok = start == 0
+                || !line[..start]
+                    .chars()
+                    .next_back()
+                    .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
+            let end = start + word.len();
+            let after_ok = end == line.len()
+                || !line[end..]
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
+            if before_ok && after_ok {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Builds the combined `[epoch:]version-release` string for the package.
@@ -319,6 +486,9 @@ fn translate_rpm_relations(
     unmapped_hard: &mut BTreeSet<String>,
 ) -> Result<Vec<DependencyGroup>> {
     let mut groups = Vec::new();
+    let mut seen: BTreeSet<(String, Option<String>)> = BTreeSet::new();
+    let allow_soname_fallback = field_name != "Provides";
+
     for relation in relations {
         let name = relation.name.trim();
         if name.is_empty() {
@@ -349,6 +519,7 @@ fn translate_rpm_relations(
             field_name,
             map,
             strict,
+            allow_soname_fallback,
             options,
             mapped,
             warnings,
@@ -374,12 +545,56 @@ fn translate_rpm_relations(
                 constraint.version.raw
             ));
         }
+
+        let dedup_key = (
+            dependency.name.clone(),
+            dependency
+                .constraint
+                .as_ref()
+                .map(|c| format!("{}{}", c.op.as_str(), c.version.raw)),
+        );
+        if !seen.insert(dedup_key) {
+            continue;
+        }
+
         groups.push(DependencyGroup {
             alternatives: vec![dependency],
             raw: format_rpm_relation_raw(relation),
         });
     }
     Ok(groups)
+}
+
+/// Extracts the base shared-library soname and optional symbol version from an
+/// RPM library capability such as `libc.so.6(GLIBC_2.34)(64bit)` or
+/// `libz.so.1()(64bit)`.
+///
+/// Returns `(soname, symbol_version)` where `symbol_version` is `Some(...)`
+/// when a non-empty symbol version tag like `GLIBC_2.34` was stripped.
+fn parse_rpm_soname(name: &str) -> Option<(&str, Option<&str>)> {
+    let trimmed = name.trim();
+    // Strip trailing `(64bit)` architecture qualifier if present.
+    let without_bits = trimmed.strip_suffix("(64bit)").unwrap_or(trimmed);
+
+    // Strip a trailing `(SYMBOL_VER)` or `()` qualifier if present.
+    let (base, symbol_version) = if let Some(open) = without_bits.rfind('(') {
+        let inner = without_bits[open + 1..].strip_suffix(')')?;
+        let sym = if inner.is_empty() { None } else { Some(inner) };
+        (&without_bits[..open], sym)
+    } else {
+        (without_bits, None)
+    };
+
+    if !(base.contains(".so.") || base.ends_with(".so")) {
+        return None;
+    }
+    if !base.starts_with(|c: char| c.is_ascii_alphanumeric())
+        || base.contains('/')
+        || base.chars().any(char::is_whitespace)
+    {
+        return None;
+    }
+    Some((base, symbol_version))
 }
 
 /// Returns true when `name` is usable as a package name in all target formats.
@@ -480,30 +695,47 @@ fn map_dependency(
     field_name: &str,
     map: &DependencyMap,
     strict: bool,
+    allow_soname_fallback: bool,
     options: &TranslateOptions,
     mapped: &mut BTreeMap<String, String>,
     warnings: &mut BTreeSet<String>,
     unmapped_hard: &mut BTreeSet<String>,
 ) {
-    match map.resolve(&dependency.source_name) {
-        Some(target_name) => {
-            dependency.name = target_name.to_string();
-            mapped
-                .entry(dependency.source_name.clone())
-                .or_insert_with(|| target_name.to_string());
-        }
-        None => {
-            if strict && !options.allow_unmapped {
-                unmapped_hard.insert(format!("{} (in {field_name})", dependency.source_name));
-            } else {
-                warnings.insert(format!(
-                    "unmapped RPM package name {:?} in {field_name} kept unchanged",
-                    dependency.source_name
-                ));
-            }
-            dependency.name = dependency.source_name.clone();
-        }
+    if let Some(target_name) = map.resolve(&dependency.source_name) {
+        dependency.name = target_name.to_string();
+        mapped
+            .entry(dependency.source_name.clone())
+            .or_insert_with(|| target_name.to_string());
+        return;
     }
+
+    if allow_soname_fallback
+        && let Some((soname, symbol_version)) = parse_rpm_soname(&dependency.source_name)
+        && let Some(target_name) = map.resolve(soname)
+    {
+        dependency.name = target_name.to_string();
+        mapped
+            .entry(dependency.source_name.clone())
+            .or_insert_with(|| target_name.to_string());
+        if let Some(sym) = symbol_version {
+            warnings.insert(format!(
+                "RPM symbol version {sym:?} in {:?} ({field_name}) mapped to {target_name:?} \
+                 without enforcing the symbol version",
+                dependency.source_name
+            ));
+        }
+        return;
+    }
+
+    if strict && !options.allow_unmapped {
+        unmapped_hard.insert(format!("{} (in {field_name})", dependency.source_name));
+    } else {
+        warnings.insert(format!(
+            "unmapped RPM package name {:?} in {field_name} kept unchanged",
+            dependency.source_name
+        ));
+    }
+    dependency.name = dependency.source_name.clone();
 }
 
 #[cfg(test)]
@@ -896,19 +1128,103 @@ mod tests {
     #[test]
     fn never_emits_capabilities_as_package_names() {
         let mut metadata = sample_metadata();
-        metadata.requires = ["/bin/sh", "libc.so.6()(64bit)"]
-            .map(|name| RpmRelation {
-                name: name.to_string(),
-                flags: 0,
-                version: String::new(),
-            })
-            .to_vec();
+        metadata.requires = [
+            "/usr/bin/nonexistent-tool",
+            "libmystery-vendor.so.9()(64bit)",
+        ]
+        .map(|name| RpmRelation {
+            name: name.to_string(),
+            flags: 0,
+            version: String::new(),
+        })
+        .to_vec();
         let options = TranslateOptions {
             allow_unmapped: true,
         };
         let ir = translate_rpm(&metadata, sample_manifest(), &test_map(), &options).unwrap();
         assert!(ir.relations.depends.is_empty());
-        assert!(ir.report.warnings.iter().any(|w| w.contains("/bin/sh")));
+        assert!(
+            ir.report
+                .warnings
+                .iter()
+                .any(|w| w.contains("/usr/bin/nonexistent-tool"))
+        );
+        assert!(
+            ir.report
+                .warnings
+                .iter()
+                .any(|w| w.contains("libmystery-vendor.so.9()(64bit)"))
+        );
+    }
+
+    #[test]
+    fn resolves_builtin_rpm_sonames_and_file_paths_and_deduplicates() {
+        let map = DependencyMap::builtin(DEFAULT_PROFILE, "debian-bookworm").unwrap();
+        let mut metadata = sample_metadata();
+        metadata.requires = [
+            "libc.so.6()(64bit)",
+            "libc.so.6(GLIBC_2.34)(64bit)",
+            "libm.so.6(GLIBC_2.2.5)(64bit)",
+            "libpthread.so.0()(64bit)",
+            "rtld(GNU_HASH)",
+            "libz.so.1()(64bit)",
+            "/bin/sh",
+        ]
+        .map(|name| RpmRelation {
+            name: name.to_string(),
+            flags: 0,
+            version: String::new(),
+        })
+        .to_vec();
+        metadata.provides = vec![RpmRelation {
+            name: "libz.so.1()(64bit)".to_string(),
+            flags: 0,
+            version: String::new(),
+        }];
+
+        let ir = translate_rpm(
+            &metadata,
+            sample_manifest(),
+            &map,
+            &TranslateOptions::default(),
+        )
+        .unwrap();
+
+        let deps: Vec<&str> = ir
+            .relations
+            .depends
+            .iter()
+            .map(|g| g.alternatives[0].name.as_str())
+            .collect();
+        assert_eq!(deps, vec!["libc6", "zlib1g", "dash"]);
+        assert!(
+            ir.report
+                .warnings
+                .iter()
+                .any(|w| w.contains("GLIBC_2.34") && w.contains("without enforcing"))
+        );
+        // Provides should not resolve sonames through the fallback.
+        assert!(ir.relations.provides.is_empty());
+    }
+
+    #[test]
+    fn parses_rpm_soname_capabilities() {
+        assert_eq!(
+            parse_rpm_soname("libc.so.6()(64bit)"),
+            Some(("libc.so.6", None))
+        );
+        assert_eq!(
+            parse_rpm_soname("libc.so.6(GLIBC_2.34)(64bit)"),
+            Some(("libc.so.6", Some("GLIBC_2.34")))
+        );
+        assert_eq!(
+            parse_rpm_soname("libstdc++.so.6(GLIBCXX_3.4.29)"),
+            Some(("libstdc++.so.6", Some("GLIBCXX_3.4.29")))
+        );
+        assert_eq!(parse_rpm_soname("libz.so.1"), Some(("libz.so.1", None)));
+        assert_eq!(parse_rpm_soname("/bin/sh"), None);
+        assert_eq!(parse_rpm_soname("glibc"), None);
+        assert_eq!(parse_rpm_soname("rpmlib(FileDigests)"), None);
     }
 
     #[test]
@@ -946,5 +1262,60 @@ mod tests {
         .unwrap_err()
         .to_string();
         assert!(err.contains("cannot translate architecture"), "{err}");
+    }
+
+    #[test]
+    fn translates_rpm_scriptlets_and_rejects_unsupported_interpreter() {
+        let map = test_map();
+        let mut metadata = sample_metadata();
+        metadata.scripts = RpmScripts {
+            prein: Some("echo pre:$1\n".to_string()),
+            postin: Some("rpm -q hello; echo post:$1\n".to_string()),
+            postin_prog: Some("/bin/bash".to_string()),
+            preun: Some("echo preun:$1\n".to_string()),
+            postun: Some("echo postun:$1\n".to_string()),
+            ..RpmScripts::default()
+        };
+
+        let ir = translate_rpm(
+            &metadata,
+            sample_manifest(),
+            &map,
+            &TranslateOptions::default(),
+        )
+        .unwrap();
+
+        let events: Vec<LifecycleEvent> = ir.scripts.iter().map(|s| s.event).collect();
+        assert_eq!(
+            events,
+            vec![
+                LifecycleEvent::PreInstall,
+                LifecycleEvent::PreUpgrade,
+                LifecycleEvent::PostInstall,
+                LifecycleEvent::PostUpgrade,
+                LifecycleEvent::PreRemove,
+                LifecycleEvent::PostRemove,
+            ]
+        );
+        assert!(ir.scripts[0].body.contains("/bin/sh -s -- 1"));
+        assert!(ir.scripts[1].body.contains("/bin/sh -s -- 2"));
+        assert!(ir.scripts[2].body.contains("/bin/bash -s -- 1"));
+        assert!(ir.scripts[3].body.contains("/bin/bash -s -- 2"));
+        assert!(ir.scripts[4].body.contains("/bin/sh -s -- 0"));
+        assert!(ir.scripts[5].body.contains("/bin/sh -s -- 0"));
+        assert!(
+            ir.report
+                .warnings
+                .iter()
+                .any(|w| w.contains("RPM/system-specific") && w.contains("rpm"))
+        );
+
+        let mut bad = sample_metadata();
+        bad.scripts.postin = Some("print('hi')\n".to_string());
+        bad.scripts.postin_prog = Some("<lua>".to_string());
+        let err = translate_rpm(&bad, sample_manifest(), &map, &TranslateOptions::default())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("unsupported interpreter"), "{err}");
     }
 }

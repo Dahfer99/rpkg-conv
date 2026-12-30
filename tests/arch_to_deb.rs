@@ -191,7 +191,7 @@ fn converts_arch_to_deb_end_to_end() {
     );
     assert_eq!(
         ir["relations"]["suggests"][0]["alternatives"][0]["name"],
-        "python"
+        "python3"
     );
     assert_eq!(
         ir["relations"]["provides"][0]["alternatives"][0]["name"],
@@ -216,7 +216,7 @@ fn converts_arch_to_deb_end_to_end() {
         "{info}"
     );
     assert!(info.contains("Depends: libc6 (>= 2.34), zlib1g"), "{info}");
-    assert!(info.contains("Suggests: python"), "{info}");
+    assert!(info.contains("Suggests: python3"), "{info}");
     assert!(info.contains("Conflicts: old-hello"), "{info}");
     assert!(info.contains("Provides: hello-virtual (= 2.3.4)"), "{info}");
     assert!(info.contains("Replaces: old-hello"), "{info}");
@@ -304,19 +304,24 @@ fn unmapped_arch_hard_dependency_fails_by_default_and_is_allowed_with_flag() {
 }
 
 #[test]
-fn rejects_arch_package_with_install_script() {
+fn converts_arch_install_script_into_deb_maintainer_scripts() {
     let tmp = tempfile::tempdir().unwrap();
     let arch_path = tmp.path().join("scripted.pkg.tar.zst");
     let out_path = tmp.path().join("scripted.deb");
+    let control_dir = tmp.path().join("control");
+
+    let install = "\
+pre_install() { echo pre_in:$1; exit 0; }
+post_install() { echo post_in:$1; }
+pre_upgrade() { echo pre_up:$1:$2; }
+post_upgrade() { echo post_up:$1:$2; }
+pre_remove() { echo pre_rm:$1; }
+post_remove() { echo post_rm:$1; }
+";
 
     let mut builder = tar::Builder::new(Vec::new());
     append_tar_file(&mut builder, ".PKGINFO", SAMPLE_PKGINFO.as_bytes(), 0o644);
-    append_tar_file(
-        &mut builder,
-        ".INSTALL",
-        b"post_install() { echo hi; }\n",
-        0o644,
-    );
+    append_tar_file(&mut builder, ".INSTALL", install.as_bytes(), 0o644);
     append_tar_file(&mut builder, "usr/bin/hello", b"hi", 0o755);
     let tar = builder.into_inner().unwrap();
     fs::write(
@@ -332,9 +337,48 @@ fn rejects_arch_package_with_install_script() {
         .arg(&out_path)
         .output()
         .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(!output.status.success(), "conversion should fail");
-    assert!(stderr.contains(".INSTALL"), "{stderr}");
-    assert!(stderr.contains("not supported"), "{stderr}");
-    assert!(!out_path.exists());
+    assert!(
+        output.status.success(),
+        "pkgconv failed\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(stdout.contains(".INSTALL"), "{stdout}");
+
+    run_tool(
+        "dpkg-deb",
+        &[
+            "--control",
+            out_path.to_str().unwrap(),
+            control_dir.to_str().unwrap(),
+        ],
+    );
+
+    let run_script = |name: &str, args: &[&str]| -> String {
+        let out = Command::new("/bin/sh")
+            .arg(control_dir.join(name))
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{name} {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+
+    assert_eq!(run_script("preinst", &["install"]), "pre_in:1:2.3.4-5");
+    assert_eq!(
+        run_script("preinst", &["upgrade", "1:2.0.0-1", "1:2.3.4-5"]),
+        "pre_up:1:2.3.4-5:1:2.0.0-1"
+    );
+    assert_eq!(run_script("postinst", &["configure"]), "post_in:1:2.3.4-5");
+    assert_eq!(
+        run_script("postinst", &["configure", "1:2.0.0-1"]),
+        "post_up:1:2.3.4-5:1:2.0.0-1"
+    );
+    assert_eq!(run_script("prerm", &["remove"]), "pre_rm:1:2.3.4-5");
+    assert_eq!(run_script("postrm", &["remove"]), "post_rm:1:2.3.4-5");
 }

@@ -17,8 +17,8 @@ use anyhow::{Context, Result, bail};
 use crate::dependency::{DependencyMap, TranslateOptions};
 use crate::formats::arch::reader::ArchPkginfo;
 use crate::ir::{
-    ConversionReport, Dependency, DependencyGroup, MappedDependency, PackageIR, PackageRelations,
-    Version, VersionConstraint, VersionOp,
+    ConversionReport, Dependency, DependencyGroup, LifecycleEvent, LifecycleScript,
+    MappedDependency, PackageIR, PackageRelations, Version, VersionConstraint, VersionOp,
 };
 use crate::rootfs::ManifestEntry;
 
@@ -27,9 +27,11 @@ pub const DEFAULT_PROFILE: &str = "archlinux";
 /// Default Debian target used by the built-in dependency map.
 pub const DEFAULT_TARGET: &str = "debian-bookworm";
 
-/// Translates Arch metadata + payload manifest into a [`PackageIR`].
+/// Translates Arch metadata + optional `.INSTALL` script + payload manifest
+/// into a [`PackageIR`].
 pub fn translate_arch(
     pkginfo: &ArchPkginfo,
+    install_script: Option<&str>,
     manifest: Vec<ManifestEntry>,
     map: &DependencyMap,
     options: &TranslateOptions,
@@ -156,6 +158,11 @@ pub fn translate_arch(
         ));
     }
 
+    let scripts = match install_script {
+        Some(body) => translate_arch_install_script(body, &mut warnings),
+        None => Vec::new(),
+    };
+
     let report = ConversionReport {
         warnings: warnings.into_iter().collect(),
         dropped,
@@ -176,10 +183,167 @@ pub fn translate_arch(
         section: None,
         priority: None,
         relations,
-        scripts: Vec::new(),
+        scripts,
         files: manifest,
         report,
     })
+}
+
+/// Arch-only tools that may fail on Debian when invoked from `.INSTALL`.
+const ARCH_ONLY_TOOLS: &[&str] = &[
+    "pacman",
+    "vercmp",
+    "mkinitcpio",
+    "pacman-key",
+    "archlinux-java",
+    "pkgctl",
+    "makepkg",
+];
+
+/// Parses an Arch `.INSTALL` script for lifecycle hook definitions and wraps
+/// each present hook in an isolated `/bin/bash -s -- "$@"` heredoc invocation.
+fn translate_arch_install_script(
+    script_body: &str,
+    warnings: &mut BTreeSet<String>,
+) -> Vec<LifecycleScript> {
+    const HOOKS: &[(&str, LifecycleEvent)] = &[
+        ("pre_install", LifecycleEvent::PreInstall),
+        ("post_install", LifecycleEvent::PostInstall),
+        ("pre_upgrade", LifecycleEvent::PreUpgrade),
+        ("post_upgrade", LifecycleEvent::PostUpgrade),
+        ("pre_remove", LifecycleEvent::PreRemove),
+        ("post_remove", LifecycleEvent::PostRemove),
+    ];
+
+    let mut scripts = Vec::new();
+    let delimiter = heredoc_delimiter(script_body);
+    let normalized_body = if script_body.ends_with('\n') {
+        script_body.to_string()
+    } else {
+        format!("{script_body}\n")
+    };
+
+    for &(hook_name, event) in HOOKS {
+        if defines_shell_function(script_body, hook_name) {
+            let body = format!(
+                "/bin/bash -s -- \"$@\" <<'{delimiter}'\n{normalized_body}{hook_name} \"$@\"\n{delimiter}\n"
+            );
+            scripts.push(LifecycleScript { event, body });
+        }
+    }
+
+    if scripts.is_empty() {
+        warnings.insert(
+            "Arch `.INSTALL` script defines no recognized lifecycle hook functions \
+             (pre_install/post_install/pre_upgrade/post_upgrade/pre_remove/post_remove); \
+             no maintainer scripts generated"
+                .to_string(),
+        );
+        return scripts;
+    }
+
+    warnings.insert(
+        "Arch `.INSTALL` lifecycle hooks were wrapped to run via /bin/bash; review generated \
+         maintainer scripts because Arch and Debian install semantics differ"
+            .to_string(),
+    );
+    warnings.insert(
+        "Debian `purge` does not invoke any Arch `.INSTALL` hook (Arch has no purge step)"
+            .to_string(),
+    );
+
+    let mut found_arch_tools = Vec::new();
+    for &tool in ARCH_ONLY_TOOLS {
+        if script_mentions_word(script_body, tool) {
+            found_arch_tools.push(tool);
+        }
+    }
+    if !found_arch_tools.is_empty() {
+        warnings.insert(format!(
+            "Arch `.INSTALL` script references Arch-specific tool(s): {}; these may fail on \
+             Debian",
+            found_arch_tools.join(", ")
+        ));
+    }
+
+    scripts
+}
+
+/// Returns true if `script` appears to define a shell function named `name`
+/// (supports `name() { ... }` and `function name ...`).
+fn defines_shell_function(script: &str, name: &str) -> bool {
+    for raw_line in script.lines() {
+        let line = raw_line.trim_start();
+        if line.starts_with('#') {
+            continue;
+        }
+        let candidate = line.strip_prefix("function").and_then(|rest| {
+            if rest.starts_with(|c: char| c.is_ascii_whitespace()) {
+                Some(rest.trim_start())
+            } else {
+                None
+            }
+        });
+        if let Some(rest) = candidate
+            && let Some(after) = rest.strip_prefix(name)
+            && (after.is_empty()
+                || after.starts_with(|c: char| c.is_ascii_whitespace() || c == '(' || c == '{'))
+        {
+            return true;
+        }
+        if let Some(after) = line.strip_prefix(name) {
+            let after = after.trim_start();
+            if let Some(paren) = after.strip_prefix('(')
+                && paren.trim_start().starts_with(')')
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Returns a heredoc delimiter that does not appear as a line in `body`.
+fn heredoc_delimiter(body: &str) -> String {
+    let base = "__PKGCONV_ARCH_INSTALL__";
+    if !body.lines().any(|line| line == base) {
+        return base.to_string();
+    }
+    let mut counter = 1u32;
+    loop {
+        let candidate = format!("{base}_{counter}");
+        if !body.lines().any(|line| line == candidate) {
+            return candidate;
+        }
+        counter += 1;
+    }
+}
+
+/// Checks whether a non-comment line mentions `word` as a standalone token.
+fn script_mentions_word(script: &str, word: &str) -> bool {
+    for raw_line in script.lines() {
+        let line = raw_line.trim_start();
+        if line.starts_with('#') {
+            continue;
+        }
+        for (start, _) in line.match_indices(word) {
+            let before_ok = start == 0
+                || !line[..start]
+                    .chars()
+                    .next_back()
+                    .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
+            let end = start + word.len();
+            let after_ok = end == line.len()
+                || !line[end..]
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
+            if before_ok && after_ok {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Parses an Arch version string `[epoch:]pkgver-pkgrel`.
@@ -624,6 +788,7 @@ mod tests {
         let map = test_map();
         let ir = translate_arch(
             &sample_pkginfo(),
+            None,
             sample_manifest(),
             &map,
             &TranslateOptions::default(),
@@ -665,14 +830,21 @@ mod tests {
         let mut info = sample_pkginfo();
         info.depends = vec!["glibc>=2.34".to_string(), "libunknown>=1.0".to_string()];
 
-        let err = translate_arch(&info, sample_manifest(), &map, &TranslateOptions::default())
-            .unwrap_err()
-            .to_string();
+        let err = translate_arch(
+            &info,
+            None,
+            sample_manifest(),
+            &map,
+            &TranslateOptions::default(),
+        )
+        .unwrap_err()
+        .to_string();
         assert!(err.contains("unmapped Arch package name"), "{err}");
         assert!(err.contains("libunknown"), "{err}");
 
         let ir = translate_arch(
             &info,
+            None,
             sample_manifest(),
             &map,
             &TranslateOptions {
@@ -705,8 +877,14 @@ mod tests {
         info.backup = vec!["etc/hello.conf".to_string()];
         info.licenses = vec!["MIT".to_string()];
 
-        let ir =
-            translate_arch(&info, sample_manifest(), &map, &TranslateOptions::default()).unwrap();
+        let ir = translate_arch(
+            &info,
+            None,
+            sample_manifest(),
+            &map,
+            &TranslateOptions::default(),
+        )
+        .unwrap();
 
         assert_eq!(ir.relations.conflicts[0].alternatives[0].name, "old-hello");
         assert_eq!(
@@ -745,9 +923,15 @@ mod tests {
         let map = test_map();
         let mut info = sample_pkginfo();
         info.arch = "riscv64".to_string();
-        let err = translate_arch(&info, sample_manifest(), &map, &TranslateOptions::default())
-            .unwrap_err()
-            .to_string();
+        let err = translate_arch(
+            &info,
+            None,
+            sample_manifest(),
+            &map,
+            &TranslateOptions::default(),
+        )
+        .unwrap_err()
+        .to_string();
         assert!(err.contains("cannot translate architecture"), "{err}");
     }
 
@@ -758,8 +942,14 @@ mod tests {
         info.pkgver = "1.0~rc1-1".to_string();
         info.depends = vec!["glibc>=2.34~rc1".to_string()];
 
-        let ir =
-            translate_arch(&info, sample_manifest(), &map, &TranslateOptions::default()).unwrap();
+        let ir = translate_arch(
+            &info,
+            None,
+            sample_manifest(),
+            &map,
+            &TranslateOptions::default(),
+        )
+        .unwrap();
         assert!(
             ir.report
                 .warnings
@@ -772,5 +962,48 @@ mod tests {
                 .iter()
                 .any(|w| w.contains("2.34~rc1") && w.contains("constraint"))
         );
+    }
+
+    #[test]
+    fn translates_arch_install_script_hooks_and_warns() {
+        let map = test_map();
+        let install = "\
+pre_install() { echo pre_in:$1; }
+post_install() { echo post_in:$1; }
+function pre_upgrade { echo pre_up:$1:$2; }
+post_upgrade() { pacman -Q hello; echo post_up:$1:$2; }
+pre_remove() { echo pre_rm:$1; }
+post_remove() { echo post_rm:$1; }
+";
+        let ir = translate_arch(
+            &sample_pkginfo(),
+            Some(install),
+            sample_manifest(),
+            &map,
+            &TranslateOptions::default(),
+        )
+        .unwrap();
+
+        let events: Vec<LifecycleEvent> = ir.scripts.iter().map(|s| s.event).collect();
+        assert_eq!(
+            events,
+            vec![
+                LifecycleEvent::PreInstall,
+                LifecycleEvent::PostInstall,
+                LifecycleEvent::PreUpgrade,
+                LifecycleEvent::PostUpgrade,
+                LifecycleEvent::PreRemove,
+                LifecycleEvent::PostRemove,
+            ]
+        );
+        assert!(ir.scripts[1].body.contains("post_install \"$@\""));
+        assert!(ir.scripts[2].body.contains("pre_upgrade \"$@\""));
+        assert!(
+            ir.report
+                .warnings
+                .iter()
+                .any(|w| w.contains("pacman") && w.contains("Arch-specific"))
+        );
+        assert!(ir.report.warnings.iter().any(|w| w.contains("purge")));
     }
 }

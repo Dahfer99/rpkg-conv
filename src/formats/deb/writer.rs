@@ -1,14 +1,15 @@
 //! Debian `.deb` package writer.
 //!
 //! Builds the package natively in Rust:
-//! - `control.tar.gz`: deb822 `control` metadata (no maintainer scripts yet)
+//! - `control.tar.gz`: deb822 `control` metadata + optional maintainer scripts
+//!   (`preinst`, `postinst`, `prerm`, `postrm`)
 //! - `data.tar.gz`: package payload from the IR manifest + extracted rootfs
 //! - outer `ar` container with `debian-binary`, `control.tar.gz`,
 //!   `data.tar.gz` (in that order, as required by `.deb`)
 //!
-//! The writer never executes package scripts. Arch packages with `.INSTALL`
-//! scripts are rejected by the Arch reader, and the writer refuses an IR with
-//! lifecycle scripts instead of guessing a Debian maintainer-script mapping.
+//! The writer never executes package scripts. Lifecycle script bodies from the
+//! IR are mapped into Debian `preinst`/`postinst`/`prerm`/`postrm` scripts
+//! using `case "$1" in ... esac`.
 #![allow(dead_code)] // Some helpers are used by tests / future steps.
 
 use std::fs::{self, File};
@@ -19,7 +20,7 @@ use anyhow::{Context, Result, bail};
 use flate2::Compression;
 use flate2::write::GzEncoder;
 
-use crate::ir::{Dependency, DependencyGroup, PackageIR, Version, VersionOp};
+use crate::ir::{Dependency, DependencyGroup, LifecycleEvent, PackageIR, Version, VersionOp};
 use crate::rootfs::{EntryKind, ManifestEntry};
 
 /// Builds a Debian `.deb` from the IR and extracted rootfs.
@@ -35,15 +36,9 @@ pub fn write_deb_package(ir: &PackageIR, rootfs: &Path, output: &Path) -> Result
 
 /// Builds the full `.deb` archive in memory (separated for unit tests).
 fn build_deb_bytes(ir: &PackageIR, rootfs: &Path) -> Result<Vec<u8>> {
-    if !ir.scripts.is_empty() {
-        bail!(
-            "Debian writer does not support lifecycle scripts yet; \
-             cannot translate the IR's maintainer scripts to .deb"
-        );
-    }
-
     let control = build_control_file(ir)?;
-    let control_tar = build_control_tar(package_mtime(ir), &control)?;
+    let scripts = build_maintainer_scripts(ir)?;
+    let control_tar = build_control_tar(package_mtime(ir), &control, &scripts)?;
     let data_tar = build_data_tar(ir, rootfs)?;
 
     let control_gz = gzip_bytes(&control_tar).context("failed to gzip control tarball")?;
@@ -57,6 +52,121 @@ fn build_deb_bytes(ir: &PackageIR, rootfs: &Path) -> Result<Vec<u8>> {
     ar_builder
         .into_inner()
         .context("failed to finish .deb ar archive")
+}
+
+/// Generates Debian maintainer scripts (`preinst`, `postinst`, `prerm`,
+/// `postrm`) from the IR's lifecycle scripts.
+fn build_maintainer_scripts(ir: &PackageIR) -> Result<Vec<(&'static str, String)>> {
+    use std::collections::BTreeMap;
+
+    let mut by_event: BTreeMap<LifecycleEvent, &str> = BTreeMap::new();
+    for script in &ir.scripts {
+        if by_event
+            .insert(script.event, script.body.as_str())
+            .is_some()
+        {
+            bail!("duplicate lifecycle script for event {:?}", script.event);
+        }
+    }
+    if by_event.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let pkg_ver = shell_single_quote(&format_deb_version(&ir.version));
+    let mut out = Vec::new();
+
+    // preinst: `install` -> PreInstall(new), `upgrade <old> <new>` -> PreUpgrade(new, old)
+    let mut preinst_arms = Vec::new();
+    if let Some(body) = by_event.get(&LifecycleEvent::PreInstall) {
+        preinst_arms.push(format_case_arm(
+            "install",
+            &format!("set -- {pkg_ver}"),
+            body,
+        ));
+    }
+    if let Some(body) = by_event.get(&LifecycleEvent::PreUpgrade) {
+        preinst_arms.push(format_case_arm(
+            "upgrade",
+            &format!(
+                "set -- \"${{3:-{}}}\" \"$2\"",
+                format_deb_version(&ir.version)
+            ),
+            body,
+        ));
+    }
+    if !preinst_arms.is_empty() {
+        out.push(("preinst", wrap_debian_script(&preinst_arms)));
+    }
+
+    // postinst: `configure` (no $2) -> PostInstall(new), `configure <old>` -> PostUpgrade(new, old)
+    let post_install = by_event.get(&LifecycleEvent::PostInstall).copied();
+    let post_upgrade = by_event.get(&LifecycleEvent::PostUpgrade).copied();
+    if post_install.is_some() || post_upgrade.is_some() {
+        let mut arm = String::from("  configure)\n");
+        arm.push_str("    if [ -n \"$2\" ]; then\n");
+        if let Some(body) = post_upgrade {
+            arm.push_str(&format!("      set -- {pkg_ver} \"$2\"\n"));
+            arm.push_str(&verbatim_script(body));
+        } else {
+            arm.push_str("      :\n");
+        }
+        arm.push_str("    else\n");
+        if let Some(body) = post_install {
+            arm.push_str(&format!("      set -- {pkg_ver}\n"));
+            arm.push_str(&verbatim_script(body));
+        } else {
+            arm.push_str("      :\n");
+        }
+        arm.push_str("    fi\n");
+        arm.push_str("    ;;\n");
+        out.push(("postinst", wrap_debian_script(&[arm])));
+    }
+
+    // prerm: `remove` -> PreRemove(old)
+    if let Some(body) = by_event.get(&LifecycleEvent::PreRemove) {
+        let arm = format_case_arm("remove", &format!("set -- {pkg_ver}"), body);
+        out.push(("prerm", wrap_debian_script(&[arm])));
+    }
+
+    // postrm: `remove` -> PostRemove(old)
+    if let Some(body) = by_event.get(&LifecycleEvent::PostRemove) {
+        let arm = format_case_arm("remove", &format!("set -- {pkg_ver}"), body);
+        out.push(("postrm", wrap_debian_script(&[arm])));
+    }
+
+    Ok(out)
+}
+
+fn format_case_arm(action: &str, set_args: &str, body: &str) -> String {
+    let mut out = format!("  {action})\n    {set_args}\n");
+    out.push_str(&verbatim_script(body));
+    out.push_str("    ;;\n");
+    out
+}
+
+/// Emits a script body verbatim (no indentation) so heredoc delimiters and
+/// multi-line string literals stay intact at column 0.
+fn verbatim_script(body: &str) -> String {
+    if body.is_empty() {
+        "    :\n".to_string()
+    } else if body.ends_with('\n') {
+        body.to_string()
+    } else {
+        format!("{body}\n")
+    }
+}
+
+fn wrap_debian_script(arms: &[String]) -> String {
+    let mut out = String::from("#!/bin/sh\nset -e\n\ncase \"$1\" in\n");
+    for arm in arms {
+        out.push_str(arm);
+    }
+    out.push_str("esac\n");
+    out
+}
+
+fn shell_single_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
 }
 
 /// Builds the deb822 `control` file text from the IR.
@@ -229,14 +339,32 @@ fn package_mtime(ir: &PackageIR) -> u64 {
     ir.files.iter().map(|entry| entry.mtime).max().unwrap_or(0)
 }
 
-/// Builds `control.tar` containing only the `control` file.
-fn build_control_tar(mtime: u64, control: &str) -> Result<Vec<u8>> {
+/// Builds `control.tar` containing `control` and optional maintainer scripts.
+fn build_control_tar(
+    mtime: u64,
+    control: &str,
+    scripts: &[(&'static str, String)],
+) -> Result<Vec<u8>> {
     let mut builder = tar::Builder::new(Vec::new());
-    let data = control.as_bytes();
+    append_control_entry(&mut builder, "control", control.as_bytes(), 0o644, mtime)?;
+    for (name, body) in scripts {
+        append_control_entry(&mut builder, name, body.as_bytes(), 0o755, mtime)?;
+    }
+    builder
+        .into_inner()
+        .context("failed to finish control tarball")
+}
 
+fn append_control_entry(
+    builder: &mut tar::Builder<Vec<u8>>,
+    name: &str,
+    data: &[u8],
+    mode: u32,
+    mtime: u64,
+) -> Result<()> {
     let mut header = tar::Header::new_gnu();
     header.set_size(data.len() as u64);
-    header.set_mode(0o644);
+    header.set_mode(mode);
     header.set_mtime(mtime);
     header.set_entry_type(tar::EntryType::Regular);
     header.set_uid(0);
@@ -248,11 +376,8 @@ fn build_control_tar(mtime: u64, control: &str) -> Result<Vec<u8>> {
     header.set_cksum();
 
     builder
-        .append_data(&mut header, "control", data)
-        .context("failed to append `control` to control tarball")?;
-    builder
-        .into_inner()
-        .context("failed to finish control tarball")
+        .append_data(&mut header, name, data)
+        .with_context(|| format!("failed to append `{name}` to control tarball"))
 }
 
 /// Builds `data.tar` from the manifest and extracted rootfs.
@@ -747,18 +872,52 @@ mod tests {
     }
 
     #[test]
-    fn rejects_lifecycle_scripts_and_unsupported_architecture() {
+    fn writes_maintainer_scripts_and_rejects_unsupported_architecture() {
         let tmp = tempfile::tempdir().unwrap();
         let rootfs = tmp.path().join("rootfs");
         fs::create_dir_all(&rootfs).unwrap();
+        write_sample_rootfs(&rootfs, &sample_ir().files);
 
         let mut ir = sample_ir();
-        ir.scripts.push(crate::ir::LifecycleScript {
-            event: crate::ir::LifecycleEvent::PostInstall,
-            body: "echo hi\n".to_string(),
-        });
-        let err = build_deb_bytes(&ir, &rootfs).unwrap_err().to_string();
-        assert!(err.contains("does not support lifecycle scripts"), "{err}");
+        ir.scripts = vec![
+            crate::ir::LifecycleScript {
+                event: crate::ir::LifecycleEvent::PreInstall,
+                body: "echo pre_in:$1\n".to_string(),
+            },
+            crate::ir::LifecycleScript {
+                event: crate::ir::LifecycleEvent::PostInstall,
+                body: "echo post_in:$1\n".to_string(),
+            },
+            crate::ir::LifecycleScript {
+                event: crate::ir::LifecycleEvent::PreUpgrade,
+                body: "echo pre_up:$1:$2\n".to_string(),
+            },
+            crate::ir::LifecycleScript {
+                event: crate::ir::LifecycleEvent::PostUpgrade,
+                body: "echo post_up:$1:$2\n".to_string(),
+            },
+            crate::ir::LifecycleScript {
+                event: crate::ir::LifecycleEvent::PreRemove,
+                body: "echo pre_rm:$1\n".to_string(),
+            },
+            crate::ir::LifecycleScript {
+                event: crate::ir::LifecycleEvent::PostRemove,
+                body: "echo post_rm:$1\n".to_string(),
+            },
+        ];
+        let bytes = build_deb_bytes(&ir, &rootfs).unwrap();
+        let package = read_deb_from(bytes.as_slice()).unwrap();
+        let control = parse_control_tar(&package.control_tar).unwrap();
+        assert!(control.scripts.preinst.unwrap().contains("echo pre_in:$1"));
+        assert!(
+            control
+                .scripts
+                .postinst
+                .unwrap()
+                .contains("echo post_in:$1")
+        );
+        assert!(control.scripts.prerm.unwrap().contains("echo pre_rm:$1"));
+        assert!(control.scripts.postrm.unwrap().contains("echo post_rm:$1"));
 
         let mut ir = sample_ir();
         ir.architecture = "riscv64".to_string();

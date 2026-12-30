@@ -3,7 +3,8 @@
 //! An Arch package is a tar archive (usually zstd-compressed) containing:
 //! - `.PKGINFO`: metadata in `key = value` lines (required)
 //! - `.MTREE`, `.BUILDINFO`, `.CHANGELOG`: optional metadata (ignored here)
-//! - `.INSTALL`: optional maintainer script (rejected in Milestone 2)
+//! - `.INSTALL`: optional maintainer script (extracted as UTF-8 text; never
+//!   executed during conversion)
 //! - the package payload at the archive root
 //!
 //! The payload tar bytes are kept uncompressed for safe rootfs extraction,
@@ -58,6 +59,8 @@ pub struct ArchPkginfo {
 pub struct ArchPackage {
     /// Parsed `.PKGINFO` metadata.
     pub pkginfo: ArchPkginfo,
+    /// Optional raw UTF-8 contents of `.INSTALL` (never executed during conversion).
+    pub install_script: Option<String>,
     /// Uncompressed tar bytes of the whole package (metadata included; the
     /// rootfs unpacker skips the metadata entries).
     pub payload_tar: Vec<u8>,
@@ -75,6 +78,7 @@ pub fn read_arch_from(raw: &[u8]) -> Result<ArchPackage> {
     let tar_bytes = decompress_package_tar(raw)?;
 
     let mut pkginfo_text: Option<String> = None;
+    let mut install_script: Option<String> = None;
 
     {
         let mut archive = tar::Archive::new(tar_bytes.as_slice());
@@ -103,10 +107,16 @@ pub fn read_arch_from(raw: &[u8]) -> Result<ArchPackage> {
                     }
                 }
                 ".INSTALL" => {
-                    bail!(
-                        "Arch package contains a `.INSTALL` maintainer script, which is not \
-                         supported by Arch -> .deb conversion yet"
-                    );
+                    if !entry.header().entry_type().is_file() {
+                        bail!("Arch `.INSTALL` entry is not a regular file");
+                    }
+                    let mut text = String::new();
+                    entry
+                        .read_to_string(&mut text)
+                        .context("Arch `.INSTALL` file is not valid UTF-8")?;
+                    if install_script.replace(text).is_some() {
+                        bail!("Arch package contains duplicate `.INSTALL` entries");
+                    }
                 }
                 // Other package metadata and payload entries are handled later
                 // (or ignored).
@@ -120,6 +130,7 @@ pub fn read_arch_from(raw: &[u8]) -> Result<ArchPackage> {
 
     Ok(ArchPackage {
         pkginfo,
+        install_script,
         payload_tar: tar_bytes,
     })
 }
@@ -400,14 +411,22 @@ backup = etc/hello.conf
     }
 
     #[test]
-    fn rejects_install_script() {
+    fn extracts_install_script_and_rejects_duplicates() {
+        let script = "post_install() { echo hi; }\n";
         let tar = build_tar(&[
             (".PKGINFO", b"pkgname = hello\npkgver = 1.0-1\narch = any\n"),
-            (".INSTALL", b"post_install() { echo hi; }\n"),
+            (".INSTALL", script.as_bytes()),
         ]);
-        let err = read_arch_from(&zstd(&tar)).unwrap_err().to_string();
-        assert!(err.contains(".INSTALL"), "{err}");
-        assert!(err.contains("not supported"), "{err}");
+        let package = read_arch_from(&zstd(&tar)).unwrap();
+        assert_eq!(package.install_script.as_deref(), Some(script));
+
+        let dup_tar = build_tar(&[
+            (".PKGINFO", b"pkgname = hello\npkgver = 1.0-1\narch = any\n"),
+            (".INSTALL", b"post_install() { echo a; }\n"),
+            (".INSTALL", b"post_install() { echo b; }\n"),
+        ]);
+        let err = read_arch_from(&zstd(&dup_tar)).unwrap_err().to_string();
+        assert!(err.contains("duplicate `.INSTALL`"), "{err}");
     }
 
     #[test]

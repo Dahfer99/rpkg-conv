@@ -594,23 +594,62 @@ fn rpm_unmapped_hard_dependency_fails_unless_allowed() {
 }
 
 #[test]
-fn rejects_rpm_package_with_scriptlet() {
+fn converts_rpm_package_with_scriptlet_to_deb_and_arch() {
     let tmp = tempfile::tempdir().unwrap();
     let rpm_path = build_rpm_fixture(tmp.path(), "scripted", &["glibc>=2.34"], true);
-    let out_path = tmp.path().join("scripted.deb");
+    let deb_out = tmp.path().join("scripted.deb");
+    let arch_out = tmp.path().join("scripted.pkg.tar.zst");
 
+    // RPM -> .deb
     let output = Command::new(env!("CARGO_BIN_EXE_pkgconv"))
         .arg("convert")
         .arg(&rpm_path)
         .arg("-o")
-        .arg(&out_path)
+        .arg(&deb_out)
         .output()
         .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(!output.status.success(), "conversion should fail");
-    assert!(stderr.contains("scriptlet"), "{stderr}");
-    assert!(stderr.contains("Postin"), "{stderr}");
-    assert!(!out_path.exists());
+    assert!(
+        output.status.success(),
+        "rpm -> deb failed\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    let control_dir = tmp.path().join("deb-control");
+    run_tool(
+        "dpkg-deb",
+        &[
+            "--control",
+            deb_out.to_str().unwrap(),
+            control_dir.to_str().unwrap(),
+        ],
+    );
+    let postinst = Command::new("/bin/sh")
+        .arg(control_dir.join("postinst"))
+        .arg("configure")
+        .output()
+        .unwrap();
+    assert!(postinst.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&postinst.stdout).trim(),
+        "installed"
+    );
+
+    // RPM -> Arch
+    let output = Command::new(env!("CARGO_BIN_EXE_pkgconv"))
+        .arg("convert")
+        .arg(&rpm_path)
+        .arg("-o")
+        .arg(&arch_out)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "rpm -> arch failed\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    let info = run_tool("pacman", &["-Qip", arch_out.to_str().unwrap()]);
+    assert!(info.contains("Install Script  : Yes"), "{info}");
 }
 
 // ---------------------------------------------------------------------------
@@ -720,7 +759,7 @@ fn converts_deb_to_rpm_end_to_end() {
 }
 
 #[test]
-fn deb_with_maintainer_scripts_is_rejected_for_rpm_target() {
+fn converts_deb_with_maintainer_scripts_to_rpm() {
     let tmp = tempfile::tempdir().unwrap();
     let deb_path = tmp.path().join("scripted.deb");
     let out_path = tmp.path().join("scripted.rpm");
@@ -728,7 +767,7 @@ fn deb_with_maintainer_scripts_is_rejected_for_rpm_target() {
         &deb_path,
         build_deb(
             SAMPLE_CONTROL,
-            &[("postinst", b"#!/bin/sh\necho configured\n")],
+            &[("postinst", b"#!/bin/sh\necho configured:$1\n")],
         ),
     )
     .unwrap();
@@ -740,13 +779,19 @@ fn deb_with_maintainer_scripts_is_rejected_for_rpm_target() {
         .arg(&out_path)
         .output()
         .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(!output.status.success(), "conversion should fail");
     assert!(
-        stderr.contains("RPM writer does not support lifecycle scripts"),
-        "{stderr}"
+        output.status.success(),
+        "pkgconv failed\nstdout:\n{stdout}\nstderr:\n{stderr}"
     );
-    assert!(!out_path.exists());
+    assert!(stdout.contains("RPM scriptlets"), "{stdout}");
+
+    let rpm_db = tmp.path().join("rpmdb");
+    fs::create_dir_all(&rpm_db).unwrap();
+    let scripts = run_rpm(&rpm_db, &["-qp", "--scripts", out_path.to_str().unwrap()]);
+    assert!(scripts.contains("postinstall scriptlet"), "{scripts}");
+    assert!(scripts.contains("echo configured:$1"), "{scripts}");
 }
 
 #[test]
@@ -791,7 +836,7 @@ fn converts_arch_to_rpm_end_to_end() {
     );
     assert_eq!(
         ir["relations"]["suggests"][0]["alternatives"][0]["name"],
-        "python"
+        "python3"
     );
 
     let rpm_db = tmp.path().join("rpmdb");
@@ -809,7 +854,7 @@ fn converts_arch_to_rpm_end_to_end() {
     assert!(requires.contains("zlib-ng-compat"), "{requires}");
 
     let suggests = run_rpm(&rpm_db, &["-qp", "--suggests", out_path.to_str().unwrap()]);
-    assert_eq!(suggests.trim(), "python");
+    assert_eq!(suggests.trim(), "python3");
     let provides = run_rpm(&rpm_db, &["-qp", "--provides", out_path.to_str().unwrap()]);
     assert!(provides.contains("hello-virtual = 2.3.4"), "{provides}");
     let conflicts = run_rpm(&rpm_db, &["-qp", "--conflicts", out_path.to_str().unwrap()]);
@@ -821,4 +866,42 @@ fn converts_arch_to_rpm_end_to_end() {
     fs::create_dir_all(&extracted).unwrap();
     extract_rpm_payload(&out_path, &extracted);
     assert_rpm_payload(&extracted);
+}
+
+#[test]
+fn converts_rpm_soname_and_shell_deps_without_allow_unmapped() {
+    let tmp = tempfile::tempdir().unwrap();
+    let rpm_path = build_rpm_fixture(
+        tmp.path(),
+        "sonames",
+        &[
+            "libc.so.6()(64bit)",
+            "libc.so.6(GLIBC_2.34)(64bit)",
+            "libz.so.1()(64bit)",
+            "/bin/sh",
+        ],
+        false,
+    );
+    let deb_out = tmp.path().join("sonames.deb");
+
+    let output = Command::new(env!("CARGO_BIN_EXE_pkgconv"))
+        .arg("convert")
+        .arg(&rpm_path)
+        .arg("-o")
+        .arg(&deb_out)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "pkgconv failed\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(stdout.contains("GLIBC_2.34"), "{stdout}");
+
+    let info = run_tool("dpkg-deb", &["--info", deb_out.to_str().unwrap()]);
+    assert!(
+        info.contains("Depends: libc6, zlib1g, dash"),
+        "expected resolved runtime deps in deb control:\n{info}"
+    );
 }

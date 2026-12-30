@@ -5,11 +5,12 @@
 //! `nfpm package --packager rpm --config <file> --target <output>`.
 //!
 //! This module turns a [`PackageIR`] + extracted rootfs into that nFPM config
-//! and runs it. Milestone 3 supports scriptless RPM packages only: the writer
-//! rejects an IR with lifecycle scripts instead of guessing an RPM scriptlet
-//! mapping, and package scripts are never executed during conversion.
+//! and runs it. Lifecycle scripts from the IR are written to temporary files
+//! and handed to nFPM via `scripts` (`preinstall`/`postinstall`/`preremove`/
+//! `postremove`). Package scripts are never executed during conversion.
 #![allow(dead_code)] // Some helpers are used by tests / future steps.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 use std::process::Command;
@@ -17,7 +18,7 @@ use std::process::Command;
 use anyhow::{Context, Result, bail};
 use serde::Serialize;
 
-use crate::ir::{Dependency, DependencyGroup, PackageIR, Version, VersionOp};
+use crate::ir::{Dependency, DependencyGroup, LifecycleEvent, PackageIR, Version, VersionOp};
 use crate::rootfs::{EntryKind, ManifestEntry};
 
 /// JSON config format expected by nFPM. Only the fields we need are included.
@@ -54,6 +55,21 @@ struct NfpmConfig {
     /// Don't let nFPM treat `*`, `?`, `[` inside file names as glob patterns.
     disable_globbing: bool,
     contents: Vec<NfpmContent>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    scripts: Option<NfpmScripts>,
+}
+
+/// Lifecycle script paths accepted by nFPM for RPM targets.
+#[derive(Debug, Serialize, Default)]
+struct NfpmScripts {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    preinstall: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    postinstall: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    preremove: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    postremove: Option<String>,
 }
 
 /// One entry in nFPM's `contents` list.
@@ -100,7 +116,7 @@ struct RpmVersion {
 /// to regular files, dropped `Breaks`/`Section`/`Priority` entries).
 pub fn write_rpm_package(ir: &PackageIR, rootfs: &Path, output: &Path) -> Result<Vec<String>> {
     let work = tempfile::tempdir().context("failed to create temp directory for nFPM config")?;
-    let (config, notes) = build_config(ir, rootfs)?;
+    let (config, notes) = build_config(ir, rootfs, work.path())?;
 
     let config_path = work.path().join("nfpm.json");
     let json = serde_json::to_string_pretty(&config)
@@ -162,14 +178,11 @@ fn is_system_dir(path: &str) -> bool {
 
 /// Converts the IR into the serde-serializable nFPM config.
 /// Kept separate from process execution so it can be unit-tested.
-fn build_config(ir: &PackageIR, rootfs: &Path) -> Result<(NfpmConfig, Vec<String>)> {
-    if !ir.scripts.is_empty() {
-        bail!(
-            "RPM writer does not support lifecycle scripts yet; only scriptless RPM \
-             packages are supported"
-        );
-    }
-
+fn build_config(
+    ir: &PackageIR,
+    rootfs: &Path,
+    work_dir: &Path,
+) -> Result<(NfpmConfig, Vec<String>)> {
     let arch = map_ir_architecture_to_rpm(&ir.architecture).with_context(|| {
         format!(
             "cannot translate IR architecture {:?} to an RPM architecture",
@@ -226,6 +239,8 @@ fn build_config(ir: &PackageIR, rootfs: &Path) -> Result<(NfpmConfig, Vec<String
         contents.push(make_content(entry, rootfs, &mut notes)?);
     }
 
+    let scripts = write_rpm_scripts(ir, work_dir, &mut notes)?;
+
     let config = NfpmConfig {
         name: ir.name.clone(),
         arch,
@@ -245,9 +260,142 @@ fn build_config(ir: &PackageIR, rootfs: &Path) -> Result<(NfpmConfig, Vec<String
         replaces,
         disable_globbing: true,
         contents,
+        scripts,
     };
 
     Ok((config, notes))
+}
+
+/// Writes RPM scriptlet wrappers (`preinstall`, `postinstall`, `preremove`,
+/// `postremove`) to `<work_dir>/scripts/` and returns their paths for nFPM.
+fn write_rpm_scripts(
+    ir: &PackageIR,
+    work_dir: &Path,
+    notes: &mut Vec<String>,
+) -> Result<Option<NfpmScripts>> {
+    if ir.scripts.is_empty() {
+        return Ok(None);
+    }
+
+    let mut by_event: BTreeMap<LifecycleEvent, &str> = BTreeMap::new();
+    for script in &ir.scripts {
+        if by_event
+            .insert(script.event, script.body.as_str())
+            .is_some()
+        {
+            bail!("duplicate lifecycle script for event {:?}", script.event);
+        }
+    }
+
+    let scripts_dir = work_dir.join("scripts");
+    fs::create_dir_all(&scripts_dir)
+        .with_context(|| format!("failed to create {}", scripts_dir.display()))?;
+
+    let mut out = NfpmScripts::default();
+    let mut has_any = false;
+
+    let write_one = |filename: &str, content: String| -> Result<String> {
+        let path = scripts_dir.join(filename);
+        fs::write(&path, content)
+            .with_context(|| format!("failed to write script {}", path.display()))?;
+        path.to_str()
+            .with_context(|| format!("non-UTF-8 script path {}", path.display()))
+            .map(str::to_string)
+    };
+
+    // RPM passes $1 = number of installed instances after the transaction:
+    //   %pre / %post:   1 = fresh install, >=2 = upgrade
+    //   %preun / %postun: 0 = final removal, >=1 = upgrade
+    if let Some(body) = build_install_upgrade_script(
+        by_event.get(&LifecycleEvent::PreInstall).copied(),
+        by_event.get(&LifecycleEvent::PreUpgrade).copied(),
+        &ir.version.raw,
+    ) {
+        out.preinstall = Some(write_one("preinstall.sh", body)?);
+        has_any = true;
+    }
+    if let Some(body) = build_install_upgrade_script(
+        by_event.get(&LifecycleEvent::PostInstall).copied(),
+        by_event.get(&LifecycleEvent::PostUpgrade).copied(),
+        &ir.version.raw,
+    ) {
+        out.postinstall = Some(write_one("postinstall.sh", body)?);
+        has_any = true;
+    }
+    if let Some(body) = build_remove_script(
+        by_event.get(&LifecycleEvent::PreRemove).copied(),
+        &ir.version.raw,
+    ) {
+        out.preremove = Some(write_one("preremove.sh", body)?);
+        has_any = true;
+    }
+    if let Some(body) = build_remove_script(
+        by_event.get(&LifecycleEvent::PostRemove).copied(),
+        &ir.version.raw,
+    ) {
+        out.postremove = Some(write_one("postremove.sh", body)?);
+        has_any = true;
+    }
+
+    if has_any {
+        notes.push(
+            "RPM scriptlets do not receive old/new version strings as $1/$2; upgrade hooks \
+             receive only the new package version"
+                .to_string(),
+        );
+    }
+
+    Ok(has_any.then_some(out))
+}
+
+fn build_install_upgrade_script(
+    on_install: Option<&str>,
+    on_upgrade: Option<&str>,
+    pkg_ver: &str,
+) -> Option<String> {
+    if on_install.is_none() && on_upgrade.is_none() {
+        return None;
+    }
+    let ver = shell_single_quote(pkg_ver);
+    let mut out = String::from("#!/bin/sh\nset -e\nif [ \"${1:-1}\" -ge 2 ]; then\n");
+    if let Some(body) = on_upgrade {
+        out.push_str(&format!("set -- {ver} \"\"\n"));
+        out.push_str(&verbatim_script(body));
+    } else {
+        out.push_str(":\n");
+    }
+    out.push_str("else\n");
+    if let Some(body) = on_install {
+        out.push_str(&format!("set -- {ver}\n"));
+        out.push_str(&verbatim_script(body));
+    } else {
+        out.push_str(":\n");
+    }
+    out.push_str("fi\n");
+    Some(out)
+}
+
+fn build_remove_script(on_remove: Option<&str>, pkg_ver: &str) -> Option<String> {
+    let body = on_remove?;
+    let ver = shell_single_quote(pkg_ver);
+    let mut out = format!("#!/bin/sh\nset -e\nif [ \"${{1:-0}}\" -eq 0 ]; then\nset -- {ver}\n");
+    out.push_str(&verbatim_script(body));
+    out.push_str("fi\n");
+    Some(out)
+}
+
+fn verbatim_script(body: &str) -> String {
+    if body.is_empty() {
+        ":\n".to_string()
+    } else if body.ends_with('\n') {
+        body.to_string()
+    } else {
+        format!("{body}\n")
+    }
+}
+
+fn shell_single_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
 }
 
 /// Maps canonical IR architecture names to RPM architecture names.
@@ -692,8 +840,9 @@ mod tests {
     #[test]
     fn builds_nfpm_config_and_reports_lossy_fields() {
         let ir = sample_ir();
+        let tmp = tempfile::tempdir().unwrap();
         let rootfs = Path::new("/tmp/opencode/fake-rootfs");
-        let (config, notes) = build_config(&ir, rootfs).unwrap();
+        let (config, notes) = build_config(&ir, rootfs, tmp.path()).unwrap();
         let value = serde_json::to_value(&config).unwrap();
 
         assert_eq!(value["name"], "hello");
@@ -731,16 +880,52 @@ mod tests {
     }
 
     #[test]
-    fn rejects_lifecycle_scripts() {
+    fn builds_config_with_lifecycle_scripts_and_rejects_duplicates() {
+        let tmp = tempfile::tempdir().unwrap();
         let mut ir = sample_ir();
-        ir.scripts = vec![LifecycleScript {
+        ir.scripts = vec![
+            LifecycleScript {
+                event: LifecycleEvent::PreInstall,
+                body: "echo pre_in\n".to_string(),
+            },
+            LifecycleScript {
+                event: LifecycleEvent::PostInstall,
+                body: "echo post_in\n".to_string(),
+            },
+            LifecycleScript {
+                event: LifecycleEvent::PreUpgrade,
+                body: "echo pre_up\n".to_string(),
+            },
+            LifecycleScript {
+                event: LifecycleEvent::PostUpgrade,
+                body: "echo post_up\n".to_string(),
+            },
+            LifecycleScript {
+                event: LifecycleEvent::PreRemove,
+                body: "echo pre_rm\n".to_string(),
+            },
+            LifecycleScript {
+                event: LifecycleEvent::PostRemove,
+                body: "echo post_rm\n".to_string(),
+            },
+        ];
+        let (config, notes) =
+            build_config(&ir, Path::new("/tmp/opencode/fake-rootfs"), tmp.path()).unwrap();
+        let scripts = config.scripts.unwrap();
+        assert!(scripts.preinstall.is_some());
+        assert!(scripts.postinstall.is_some());
+        assert!(scripts.preremove.is_some());
+        assert!(scripts.postremove.is_some());
+        assert!(notes.iter().any(|n| n.contains("RPM scriptlets")));
+
+        ir.scripts.push(LifecycleScript {
             event: LifecycleEvent::PostInstall,
-            body: "echo hi\n".to_string(),
-        }];
-        let err = build_config(&ir, Path::new("/tmp/opencode/fake-rootfs"))
+            body: "echo dup\n".to_string(),
+        });
+        let err = build_config(&ir, Path::new("/tmp/opencode/fake-rootfs"), tmp.path())
             .unwrap_err()
             .to_string();
-        assert!(err.contains("does not support lifecycle scripts"), "{err}");
+        assert!(err.contains("duplicate lifecycle script"), "{err}");
     }
 
     #[test]
@@ -784,7 +969,9 @@ mod tests {
             size: 0,
             mtime: 1_234_567_890,
         });
-        let (config, notes) = build_config(&ir, Path::new("/tmp/opencode/fake-rootfs")).unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let (config, notes) =
+            build_config(&ir, Path::new("/tmp/opencode/fake-rootfs"), tmp.path()).unwrap();
         assert_eq!(config.contents.len(), 3);
         assert!(
             notes
