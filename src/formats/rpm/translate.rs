@@ -261,6 +261,10 @@ fn translate_rpm_scripts(
             event: LifecycleEvent::PreRemove,
             body: wrap_rpm_scriptlet(shell, body, "0"),
         });
+        out.push(LifecycleScript {
+            event: LifecycleEvent::PreRemoveOnUpgrade,
+            body: wrap_rpm_scriptlet(shell, body, "1"),
+        });
     }
     if let Some(body) = scripts.postun.as_deref() {
         let shell = detect_rpm_interpreter("%postun", scripts.postun_prog.as_deref(), body)?;
@@ -269,6 +273,10 @@ fn translate_rpm_scripts(
         out.push(LifecycleScript {
             event: LifecycleEvent::PostRemove,
             body: wrap_rpm_scriptlet(shell, body, "0"),
+        });
+        out.push(LifecycleScript {
+            event: LifecycleEvent::PostRemoveOnUpgrade,
+            body: wrap_rpm_scriptlet(shell, body, "1"),
         });
     }
 
@@ -1361,7 +1369,9 @@ mod tests {
                 LifecycleEvent::PostInstall,
                 LifecycleEvent::PostUpgrade,
                 LifecycleEvent::PreRemove,
+                LifecycleEvent::PreRemoveOnUpgrade,
                 LifecycleEvent::PostRemove,
+                LifecycleEvent::PostRemoveOnUpgrade,
             ]
         );
         assert!(ir.scripts[0].body.contains("/bin/sh -s -- 1"));
@@ -1369,7 +1379,9 @@ mod tests {
         assert!(ir.scripts[2].body.contains("/bin/bash -s -- 1"));
         assert!(ir.scripts[3].body.contains("/bin/bash -s -- 2"));
         assert!(ir.scripts[4].body.contains("/bin/sh -s -- 0"));
-        assert!(ir.scripts[5].body.contains("/bin/sh -s -- 0"));
+        assert!(ir.scripts[5].body.contains("/bin/sh -s -- 1"));
+        assert!(ir.scripts[6].body.contains("/bin/sh -s -- 0"));
+        assert!(ir.scripts[7].body.contains("/bin/sh -s -- 1"));
         assert!(
             ir.report
                 .warnings

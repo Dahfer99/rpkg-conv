@@ -109,7 +109,12 @@ impl DependencyMap {
     /// Resolves a source package name through canonical capability to the
     /// target package name. Returns `None` when the name is unknown.
     pub fn resolve(&self, source_name: &str) -> Option<&str> {
-        let capability = self.source_to_canonical.get(source_name)?;
+        // Debian and Ubuntu renamed many libraries with a `t64` suffix during
+        // the 64-bit time_t transition (`libssl3` -> `libssl3t64`).
+        let capability = self.source_to_canonical.get(source_name).or_else(|| {
+            let base = source_name.strip_suffix("t64")?;
+            self.source_to_canonical.get(base)
+        })?;
         self.canonical_to_target.get(capability).map(String::as_str)
     }
 
@@ -121,5 +126,17 @@ impl DependencyMap {
     /// Target name selected for this map.
     pub fn target_profile(&self) -> &str {
         &self.target_profile
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolves_t64_library_renames() {
+        let map = DependencyMap::builtin(PROFILE_DEBIAN_BOOKWORM, PROFILE_ARCHLINUX).unwrap();
+        assert_eq!(map.resolve("libssl3t64"), map.resolve("libssl3"));
+        assert!(map.resolve("libssl3t64").is_some());
     }
 }

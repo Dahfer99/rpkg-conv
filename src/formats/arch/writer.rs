@@ -182,6 +182,33 @@ fn build_config(
     let (scripts, archlinux) = write_lifecycle_scripts(&ir.scripts, work_dir)?;
 
     // Relationship arrays: Arch dependency strings cannot express alternatives.
+    // This writer cannot keep owners, so files become root's. That must never
+    // create a setuid-root program.
+    for entry in ir.files.iter().filter(|e| e.kind == EntryKind::File) {
+        let setuid = entry.mode & 0o4000 != 0 && entry.uid != 0;
+        let setgid = entry.mode & 0o2000 != 0 && entry.gid != 0;
+        if setuid || setgid {
+            bail!(
+                "{} is setuid/setgid for a non-root owner; refusing to convert",
+                entry.path
+            );
+        }
+        if entry.uid != 0 || entry.gid != 0 {
+            notes.push(format!("{}: non-root ownership (becomes root)", entry.path));
+        }
+    }
+
+    if ir.scripts.iter().any(|s| {
+        matches!(
+            s.event,
+            LifecycleEvent::PreRemoveOnUpgrade | LifecycleEvent::PostRemoveOnUpgrade
+        )
+    }) {
+        notes.push(
+            "RPM %preun/%postun also run on upgrade; Arch runs them only on removal".to_string(),
+        );
+    }
+
     // Arch has no Pre-Depends concept; merge them into Depends.
     let mut depends = Vec::new();
     if !ir.relations.pre_depends.is_empty() {
@@ -327,6 +354,9 @@ fn write_lifecycle_scripts(
             LifecycleEvent::PostUpgrade => {
                 set_script_slot(&mut postupgrade, event_name, path_string)?
             }
+            // Arch never runs the old package's removal hooks on upgrade;
+            // the caller reports this.
+            LifecycleEvent::PreRemoveOnUpgrade | LifecycleEvent::PostRemoveOnUpgrade => {}
         }
     }
 
@@ -368,6 +398,8 @@ fn lifecycle_event_name(event: LifecycleEvent) -> &'static str {
         LifecycleEvent::PostRemove => "postremove",
         LifecycleEvent::PreUpgrade => "preupgrade",
         LifecycleEvent::PostUpgrade => "postupgrade",
+        LifecycleEvent::PreRemoveOnUpgrade => "preremove-on-upgrade",
+        LifecycleEvent::PostRemoveOnUpgrade => "postremove-on-upgrade",
     }
 }
 

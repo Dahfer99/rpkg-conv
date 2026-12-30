@@ -185,6 +185,24 @@ fn convert(
         }
     };
 
+    // A library split out on the source distro may be part of the main package
+    // on the target. Installing the result would replace the real package
+    // with one that lacks those files.
+    let self_dependency = ir
+        .relations
+        .pre_depends
+        .iter()
+        .chain(&ir.relations.depends)
+        .any(|group| group.alternatives.iter().all(|dep| dep.name == ir.name));
+    if self_dependency {
+        bail!(
+            "{:?} would depend on itself after mapping: the target distro ships those files \
+             in its own {:?} package, so install that instead of converting this one",
+            ir.name,
+            ir.name
+        );
+    }
+
     // 5. Write the target package and fold writer notes into the report.
     let writer_notes = match output_format {
         OutputFormat::Deb => formats::deb::writer::write_deb_package(&ir, &rootfs, output)

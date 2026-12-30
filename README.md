@@ -1,22 +1,15 @@
 # pkgconv
 
 A small Rust tool to convert Linux packages in all six cross-format
-directions between `.deb`, Arch `.pkg.tar.*`, and scriptless `.rpm`:
+directions between `.deb`, Arch `.pkg.tar.*`, and `.rpm`:
 
 ```text
 input -> [reader] -> IR + rootfs/ -> [writer: native .deb | nFPM Arch/RPM] -> output
 ```
 
-- `.deb -> Arch`: shell maintainer scripts (`preinst`, `postinst`, `prerm`,
-  `postrm`) are translated into Arch `.INSTALL` lifecycle hooks; debconf
-  `config` scripts are rejected because Arch has no equivalent.
-- `Arch -> .deb`: metadata in `.PKGINFO` is translated into a Debian `control`
-  file and the payload is packed into `data.tar.gz`. Arch packages containing a
-  `.INSTALL` maintainer script are currently rejected (not translated yet).
-
-- `.rpm` input: metadata comes from `rpm -qp --json`, the payload from
-  `rpm2cpio`. Packages with any scriptlet or trigger are rejected.
-- `.rpm` output: built with nFPM; input with lifecycle scripts is rejected.
+Shell install scripts are carried across (deb maintainer scripts, Arch
+`.INSTALL`, RPM `%pre`/`%post`/`%preun`/`%postun`) and are never executed during
+conversion. They are wrapped, not rewritten, so review them.
 
 ## Requirements
 
@@ -122,8 +115,7 @@ Dropped:
 
 1. **Arch reader** (`src/formats/arch/reader.rs`): decompresses the outer tar
    (zstd, xz, gzip, or plain tar, detected by magic bytes), finds and parses
-   `.PKGINFO` (`key = value` lines), and rejects packages containing `.INSTALL`
-   maintainer scripts. `.MTREE`/`.BUILDINFO`/`.CHANGELOG` metadata is ignored.
+   `.PKGINFO` (`key = value` lines), and reads `.INSTALL` if present. `.MTREE`/`.BUILDINFO`/`.CHANGELOG` metadata is ignored.
 2. **Safe payload unpack** (`src/rootfs.rs`): uses the same safety checks as
    the `.deb` reader, skipping top-level Arch metadata entries such as
    `.PKGINFO` and `.MTREE` so they do not enter the output package.
@@ -240,59 +232,25 @@ supply another file) has two sections:
 
 ## Current limitations
 
-- RPM:
-  - Scriptlets, triggers, rich (boolean) dependencies, and setuid/setgid
-    files owned by non-root are rejected.
-  - File paths and library capabilities (`/bin/sh`, `libc.so.6()(64bit)`) are
-    not package names. As hard requirements they fail by default;
-    `--allow-unmapped` drops them with a warning. Most compiled RPMs need
-    this, so check the result's runtime dependencies yourself.
-  - `%config`, `%ghost`, file capabilities, and non-root ownership are not
-    preserved, and are listed under "Dropped".
-  - RPM output omits common system directories such as `/usr` and `/etc`.
-- `.deb -> Arch`:
-  - Packages with a debconf `config` maintainer script are rejected (no Arch
-    equivalent). Shell `preinst`/`postinst`/`prerm`/`postrm` scripts must be
-    UTF-8 and use a `sh`/`dash`/`bash` shebang (or no shebang); other
-    interpreters are rejected.
-  - Maintainer script translation is mechanical shell bridging, not semantic
-    rewriting: Debian failure/rollback actions (`abort-upgrade`, `abort-install`,
-    `failed-upgrade`, `deconfigure`, `triggered`) and `postrm purge` are not
-    invoked, and scripts referencing Debian-only tools (`dpkg`, `debconf`, `ucf`,
-    `update-rc.d`, ...) will likely fail at install time (warned in the report).
-    The `triggers` metadata file is ignored.
-  - Only `amd64`, `arm64`, `i386`, and `all` architectures are supported.
-  - Dependency alternatives (`a | b`) cannot be expressed in Arch dependency
-    fields; the writer fails with a clear error if one is present.
-  - `Recommends`/`Suggests` are kept in the IR but not emitted for Arch, and are
-    listed in the report as dropped.
-  - `Breaks` has no Arch equivalent and is listed as dropped.
-  - Hard links are written as regular files (nFPM Arch has no hardlink content
-    type) and reported.
-  - File mode/mtime/owner/group names are passed to nFPM via `file_info`; temp
-    rootfs files are not `chown`ed (needs privileges).
-  - Symlink mtime is not preserved on disk (the manifest still records header
-    mtime).
-  - `~` in versions is kept and flagged, but pacman ordering may differ from
-    Debian.
-- `Arch -> .deb`:
-  - Arch packages with `.INSTALL` maintainer scripts are rejected; script
-    translation to Debian maintainer scripts is not implemented yet.
-  - `.PKGINFO` `license`, `makedepend`, and `checkdepend` are reported as
-    dropped (no direct Debian control field / build-time-only). `backup` files
-    are reported as dropped (`DEBIAN/conffiles` is not generated yet).
-  - `optdepend` entries map to `Suggests`; their description text is dropped
-    with a warning. Unmapped `optdepend` names are kept unchanged.
-  - `pkgbase`, `builddate`, `size`, `xdata`, and `.MTREE`/`.BUILDINFO`
-    metadata are ignored.
-  - The writer compresses `control.tar`/`data.tar` as gzip and does not generate
-    `md5sums`, `conffiles`, `Installed-Size`, `Section`, or `Priority` (Arch
-    metadata has no equivalent for the latter two).
-  - Only `x86_64`, `aarch64`, `i686`, and `any` architectures are supported.
-  - `~` in versions is kept and warned about because Debian ordering may differ
-    from pacman.
-- All directions: the dependency map is intentionally small and incomplete;
-  unknown hard dependencies fail unless mapped or `--allow-unmapped` is given.
+- **Binaries are not recompiled.** A program built against a newer `glibc` or a
+  different library ABI will not run, even if the package installs.
+- **The dependency map is incomplete.** Unmapped hard dependencies fail unless
+  `--allow-unmapped` is given. Debian helpers such as `init-system-helpers` and
+  `lsb-base` have no equivalent.
+- **Self-dependencies are refused**, for example Debian's `jq` needing `libjq1`,
+  which Arch ships inside `jq`.
+- **RPM capabilities** that are not package names (`/bin/sh`, library sonames)
+  are mapped where known and otherwise dropped under `--allow-unmapped`.
+- **Scripts:** debconf `config` scripts, non-shell interpreters, and RPM
+  triggers or transaction scriptlets are refused. Distro-specific tools may
+  fail. Debian `purge` and error-recovery actions are not translated.
+- **Upgrades:** RPM `%preun`/`%postun` run on upgrade for `.deb` output (timing
+  differs slightly from RPM); Arch output runs them only on removal.
+- **Ownership and file attributes:** setuid/setgid files owned by non-root are
+  refused where the owner would be lost. `%ghost` files and file capabilities
+  are not preserved.
+- **Architectures:** x86_64, aarch64, i686, armv7h, riscv64, and any.
+- The conversion report lists anything else that was changed or dropped.
 
 ## Tests
 
@@ -300,27 +258,7 @@ supply another file) has two sections:
 cargo test
 ```
 
-- Unit tests cover (RPM: metadata, translation, cpio safety, writer):
-  - `.deb` reader, control parser/script extraction, safe rootfs unpacking
-    (including malicious paths/symlinks), version and dependency parsing,
-    architecture mapping, dependency-map validation, IR translation (including
-    script action/argument mapping and rejection of unsupported interpreters),
-    nFPM config generation (including lifecycle scripts), RFC 3339 timestamps;
-  - Arch reader (`.pkg.tar.*` compression variants, `.PKGINFO` parsing,
-    duplicate/missing/malformed metadata, `.INSTALL` rejection), Arch
-    translation (versions, architectures, dependencies, reverse map, dropped
-    metadata), safe Arch payload unpacking that skips metadata, and the native
-    `.deb` writer (control generation, relationship/operator formatting, and a
-    full byte round-trip through the `.deb` reader and rootfs unpacker).
-- Integration tests:
-  - `tests/convert.rs` (4 tests): build synthetic `.deb` fixtures, run the
-    compiled `pkgconv` binary, and inspect the produced Arch package with
-    `pacman` and `bsdtar` (including extracting `.INSTALL` and calling its
-    generated lifecycle functions for install, upgrade, and remove).
-  - `tests/arch_to_deb.rs` (3 tests): build synthetic Arch `.pkg.tar.zst`
-    fixtures, run `pkgconv`, and inspect the produced `.deb` with `dpkg-deb`
-    and `dpkg` (`--info`, `--contents`, `--extract`); also cover unmapped hard
-    dependencies with/without `--allow-unmapped` and rejection of `.INSTALL`.
-- `tests/rpm.rs` (7 tests): RPM conversions end to end.
-- Total: 104 unit + 14 integration = **118 tests**.
-- Integration tests require the tools listed under Requirements.
+Unit tests live next to the code. Integration tests in `tests/` build small
+packages, run the `pkgconv` binary, and inspect the output; `tests/safety.rs`
+covers unsafe or broken conversions. They need the tools listed under
+Requirements.

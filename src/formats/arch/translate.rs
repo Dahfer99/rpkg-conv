@@ -154,7 +154,7 @@ pub fn translate_arch(
                 .trim_start_matches("./")
                 .to_string()
         })
-        .filter(|p| !p.is_empty())
+        .filter(|p| manifest.iter().any(|entry| entry.path == *p))
         .collect();
 
     let scripts = match install_script {
@@ -886,7 +886,13 @@ mod tests {
         let ir = translate_arch(
             &info,
             None,
-            sample_manifest(),
+            {
+                let mut manifest = sample_manifest();
+                let mut config = manifest[0].clone();
+                config.path = "etc/hello.conf".to_string();
+                manifest.push(config);
+                manifest
+            },
             &map,
             &TranslateOptions::default(),
         )

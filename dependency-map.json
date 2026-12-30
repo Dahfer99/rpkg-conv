@@ -107,7 +107,10 @@
       "libsecret-1-0": "libsecret",
       "desktop-file-utils": "desktop-file-utils",
       "shared-mime-info": "shared-mime-info",
-      "hicolor-icon-theme": "hicolor-icon-theme"
+      "hicolor-icon-theme": "hicolor-icon-theme",
+      "libjq1": "jq",
+      "libxxhash0": "xxhash",
+      "libpam-modules": "pam"
     },
     "archlinux": {
       "glibc": "c-library",
@@ -210,7 +213,9 @@
       "libsecret": "libsecret",
       "desktop-file-utils": "desktop-file-utils",
       "shared-mime-info": "shared-mime-info",
-      "hicolor-icon-theme": "hicolor-icon-theme"
+      "hicolor-icon-theme": "hicolor-icon-theme",
+      "jq": "jq",
+      "xxhash": "xxhash"
     },
     "fedora-40": {
       "glibc": "c-library",
@@ -433,7 +438,9 @@
       "libvorbis.so.0": "vorbis",
       "libFLAC.so.12": "flac",
       "libopus.so.0": "opus",
-      "libsecret-1.so.0": "libsecret"
+      "libsecret-1.so.0": "libsecret",
+      "jq": "jq",
+      "xxhash-libs": "xxhash"
     }
   },
   "targets": {
@@ -541,7 +548,9 @@
       "libsecret": "libsecret",
       "desktop-file-utils": "desktop-file-utils",
       "shared-mime-info": "shared-mime-info",
-      "hicolor-icon-theme": "hicolor-icon-theme"
+      "hicolor-icon-theme": "hicolor-icon-theme",
+      "jq": "jq",
+      "xxhash": "xxhash"
     },
     "debian-bookworm": {
       "c-library": "libc6",
@@ -647,7 +656,9 @@
       "libsecret": "libsecret-1-0",
       "desktop-file-utils": "desktop-file-utils",
       "shared-mime-info": "shared-mime-info",
-      "hicolor-icon-theme": "hicolor-icon-theme"
+      "hicolor-icon-theme": "hicolor-icon-theme",
+      "jq": "libjq1",
+      "xxhash": "libxxhash0"
     },
     "fedora-40": {
       "c-library": "glibc",
@@ -753,7 +764,9 @@
       "libsecret": "libsecret",
       "desktop-file-utils": "desktop-file-utils",
       "shared-mime-info": "shared-mime-info",
-      "hicolor-icon-theme": "hicolor-icon-theme"
+      "hicolor-icon-theme": "hicolor-icon-theme",
+      "jq": "jq",
+      "xxhash": "xxhash-libs"
     }
   }
 }

@@ -145,15 +145,31 @@ fn build_maintainer_scripts(ir: &PackageIR) -> Result<Vec<(&'static str, String)
     }
 
     // prerm: `remove` -> PreRemove(old)
-    if let Some(body) = by_event.get(&LifecycleEvent::PreRemove) {
-        let arm = format_case_arm("remove", &format!("set -- {pkg_ver}"), body);
-        out.push(("prerm", wrap_debian_script(&[arm])));
+    let mut arms = Vec::new();
+    for (action, event) in [
+        ("remove", LifecycleEvent::PreRemove),
+        ("upgrade", LifecycleEvent::PreRemoveOnUpgrade),
+    ] {
+        if let Some(body) = by_event.get(&event) {
+            arms.push(format_case_arm(action, &format!("set -- {pkg_ver}"), body));
+        }
+    }
+    if !arms.is_empty() {
+        out.push(("prerm", wrap_debian_script(&arms)));
     }
 
     // postrm: `remove` -> PostRemove(old)
-    if let Some(body) = by_event.get(&LifecycleEvent::PostRemove) {
-        let arm = format_case_arm("remove", &format!("set -- {pkg_ver}"), body);
-        out.push(("postrm", wrap_debian_script(&[arm])));
+    let mut arms = Vec::new();
+    for (action, event) in [
+        ("remove", LifecycleEvent::PostRemove),
+        ("upgrade", LifecycleEvent::PostRemoveOnUpgrade),
+    ] {
+        if let Some(body) = by_event.get(&event) {
+            arms.push(format_case_arm(action, &format!("set -- {pkg_ver}"), body));
+        }
+    }
+    if !arms.is_empty() {
+        out.push(("postrm", wrap_debian_script(&arms)));
     }
 
     Ok(out)
@@ -510,7 +526,29 @@ fn append_control_entry(
 /// Builds `data.tar` from the manifest and extracted rootfs.
 fn build_data_tar(ir: &PackageIR, rootfs: &Path) -> Result<Vec<u8>> {
     let mut builder = tar::Builder::new(Vec::new());
+    // dpkg needs every parent directory listed before its contents, but RPMs
+    // often omit them from the payload.
+    let mut listed: std::collections::BTreeSet<&str> =
+        ir.files.iter().map(|entry| entry.path.as_str()).collect();
     for entry in &ir.files {
+        let mut parents: Vec<&str> = entry
+            .path
+            .match_indices('/')
+            .map(|(end, _)| &entry.path[..end])
+            .collect();
+        parents.retain(|parent| listed.insert(parent));
+        for parent in parents {
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(tar::EntryType::Directory);
+            header.set_mode(0o755);
+            header.set_uid(0);
+            header.set_gid(0);
+            header.set_mtime(entry.mtime);
+            header.set_size(0);
+            builder
+                .append_data(&mut header, format!("{parent}/"), std::io::empty())
+                .with_context(|| format!("failed to add parent directory {parent}"))?;
+        }
         append_manifest_entry(&mut builder, entry, rootfs)?;
     }
     builder
@@ -968,9 +1006,13 @@ mod tests {
         assert_eq!(
             paths,
             vec![
+                "usr",
+                "usr/bin",
                 "usr/bin/hello",
                 "usr/bin/hello-hard",
                 "usr/bin/hi",
+                "usr/share",
+                "usr/share/doc",
                 "usr/share/doc/hello"
             ]
         );

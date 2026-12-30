@@ -158,6 +158,10 @@ pub enum LifecycleEvent {
     PreUpgrade,
     /// After upgrading an existing install.
     PostUpgrade,
+    /// Old package's pre-removal script, run while it is being upgraded.
+    PreRemoveOnUpgrade,
+    /// Old package's post-removal script, run while it is being upgraded.
+    PostRemoveOnUpgrade,
 }
 
 /// A script attached to a lifecycle event.
