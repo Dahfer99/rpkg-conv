@@ -203,15 +203,20 @@ fn build_config(
             "Pre-Depends: {} (merged into RPM Requires; RPM has no separate Pre-Depends field)",
             join_raw_groups(&ir.relations.pre_depends)
         ));
-        append_relation_list(&mut depends, &ir.relations.pre_depends, "Pre-Depends")?;
+        append_relation_list(
+            &mut depends,
+            &ir.relations.pre_depends,
+            "Pre-Depends",
+            &mut notes,
+        )?;
     }
-    append_relation_list(&mut depends, &ir.relations.depends, "Depends")?;
+    append_relation_list(&mut depends, &ir.relations.depends, "Depends", &mut notes)?;
 
-    let recommends = format_relation_list(&ir.relations.recommends, "Recommends")?;
-    let suggests = format_relation_list(&ir.relations.suggests, "Suggests")?;
-    let provides = format_relation_list(&ir.relations.provides, "Provides")?;
-    let conflicts = format_relation_list(&ir.relations.conflicts, "Conflicts")?;
-    let replaces = format_relation_list(&ir.relations.replaces, "Replaces")?;
+    let recommends = format_relation_list(&ir.relations.recommends, "Recommends", &mut notes)?;
+    let suggests = format_relation_list(&ir.relations.suggests, "Suggests", &mut notes)?;
+    let provides = format_relation_list(&ir.relations.provides, "Provides", &mut notes)?;
+    let conflicts = format_relation_list(&ir.relations.conflicts, "Conflicts", &mut notes)?;
+    let replaces = format_relation_list(&ir.relations.replaces, "Replaces", &mut notes)?;
 
     // RPM has no separate Breaks field; report them as dropped.
     for group in &ir.relations.breaks {
@@ -417,10 +422,12 @@ fn map_ir_architecture_to_rpm(arch: &str) -> Result<String> {
         "x86_64" => "x86_64",
         "aarch64" => "aarch64",
         "i686" => "i686",
+        "armv7h" => "armv7hl",
+        "riscv64" => "riscv64",
         "any" => "noarch",
         other => bail!(
             "unsupported architecture {other:?} for RPM target \
-             (supported: x86_64, aarch64, i686, any)"
+             (supported: x86_64, aarch64, i686, armv7h, riscv64, any)"
         ),
     };
     Ok(mapped.to_string())
@@ -496,9 +503,13 @@ fn format_rpm_constraint_version(version: &Version) -> Result<String> {
 }
 
 /// Formats a list of relationship groups for nFPM.
-fn format_relation_list(groups: &[DependencyGroup], field_name: &str) -> Result<Vec<String>> {
+fn format_relation_list(
+    groups: &[DependencyGroup],
+    field_name: &str,
+    notes: &mut Vec<String>,
+) -> Result<Vec<String>> {
     let mut out = Vec::new();
-    append_relation_list(&mut out, groups, field_name)?;
+    append_relation_list(&mut out, groups, field_name, notes)?;
     Ok(out)
 }
 
@@ -507,31 +518,41 @@ fn append_relation_list(
     out: &mut Vec<String>,
     groups: &[DependencyGroup],
     field_name: &str,
+    notes: &mut Vec<String>,
 ) -> Result<()> {
     for group in groups {
-        out.push(format_relation_group(group, field_name)?);
+        out.push(format_relation_group(group, field_name, notes)?);
     }
     Ok(())
 }
 
-/// Formats one dependency group. RPM cannot safely express Debian/Arch
-/// alternatives through nFPM, so reject multi-alternative groups.
-fn format_relation_group(group: &DependencyGroup, field_name: &str) -> Result<String> {
-    if group.alternatives.len() != 1 {
-        let mapped: Vec<String> = group
-            .alternatives
-            .iter()
-            .map(|alternative| alternative.name.clone())
-            .collect();
-        bail!(
-            "RPM {field_name} cannot express dependency alternatives: source {:?} mapped to {:?}; \
-             resolve the alternative manually before converting",
-            group.raw,
-            mapped.join(" | ")
+/// Formats one dependency group. Multiple alternatives use RPM boolean syntax
+/// `(a or b)` (supported by RPM 4.13+).
+fn format_relation_group(
+    group: &DependencyGroup,
+    field_name: &str,
+    notes: &mut Vec<String>,
+) -> Result<String> {
+    if group.alternatives.is_empty() {
+        bail!("RPM {field_name} group {:?} has no alternatives", group.raw);
+    }
+    if group.alternatives.len() == 1 {
+        return format_dependency(&group.alternatives[0])
+            .with_context(|| format!("cannot format {field_name} entry {:?}", group.raw));
+    }
+    let mut parts = Vec::with_capacity(group.alternatives.len());
+    for alternative in &group.alternatives {
+        parts.push(
+            format_dependency(alternative)
+                .with_context(|| format!("cannot format {field_name} entry {:?}", group.raw))?,
         );
     }
-    format_dependency(&group.alternatives[0])
-        .with_context(|| format!("cannot format {field_name} entry {:?}", group.raw))
+    let expr = format!("({})", parts.join(" or "));
+    notes.push(format!(
+        "alternative {field_name} {:?} emitted as RPM boolean dependency {expr:?} (requires RPM 4.13+)",
+        group.raw
+    ));
+    Ok(expr)
 }
 
 /// Formats one dependency as `name`, `name>=version`, etc.
@@ -782,8 +803,10 @@ mod tests {
         assert_eq!(map_ir_architecture_to_rpm("x86_64").unwrap(), "x86_64");
         assert_eq!(map_ir_architecture_to_rpm("aarch64").unwrap(), "aarch64");
         assert_eq!(map_ir_architecture_to_rpm("i686").unwrap(), "i686");
+        assert_eq!(map_ir_architecture_to_rpm("armv7h").unwrap(), "armv7hl");
+        assert_eq!(map_ir_architecture_to_rpm("riscv64").unwrap(), "riscv64");
         assert_eq!(map_ir_architecture_to_rpm("any").unwrap(), "noarch");
-        assert!(map_ir_architecture_to_rpm("riscv64").is_err());
+        assert!(map_ir_architecture_to_rpm("sparc64").is_err());
     }
 
     #[test]
@@ -945,7 +968,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_dependency_alternatives() {
+    fn emits_rpm_boolean_dependency_for_alternatives() {
         let group = DependencyGroup {
             alternatives: vec![
                 Dependency {
@@ -961,13 +984,10 @@ mod tests {
             ],
             raw: "libgtk-3-0 | libgtk-4-1".to_string(),
         };
-        let err = format_relation_group(&group, "Depends")
-            .unwrap_err()
-            .to_string();
-        assert!(
-            err.contains("cannot express dependency alternatives"),
-            "{err}"
-        );
+        let mut notes = Vec::new();
+        let expr = format_relation_group(&group, "Depends", &mut notes).unwrap();
+        assert_eq!(expr, "(gtk3 or gtk4)");
+        assert!(notes.iter().any(|n| n.contains("RPM 4.13+")));
     }
 
     #[test]

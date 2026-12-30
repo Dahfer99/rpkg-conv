@@ -440,10 +440,12 @@ pub fn map_rpm_architecture(arch: &str) -> Result<String> {
         "x86_64" => "x86_64",
         "aarch64" => "aarch64",
         "i386" | "i486" | "i586" | "i686" => "i686",
+        "armv7hl" | "armv7h" | "armv7l" => "armv7h",
+        "riscv64" => "riscv64",
         "noarch" => "any",
         other => bail!(
             "unsupported RPM architecture {other:?} \
-             (supported: x86_64, aarch64, i386/i586/i686, noarch)"
+             (supported: x86_64, aarch64, i386/i586/i686, armv7hl, riscv64, noarch)"
         ),
     };
     Ok(mapped.to_string())
@@ -499,6 +501,37 @@ fn translate_rpm_relations(
             continue;
         }
         if is_rich_dependency(name) {
+            if let Some(alts) = parse_simple_rich_or(name) {
+                let mut alternatives = Vec::with_capacity(alts.len());
+                for alt_name in alts {
+                    let mut dep = Dependency {
+                        name: alt_name.to_string(),
+                        source_name: alt_name.to_string(),
+                        constraint: None,
+                    };
+                    map_dependency(
+                        &mut dep,
+                        field_name,
+                        map,
+                        strict,
+                        allow_soname_fallback,
+                        options,
+                        mapped,
+                        warnings,
+                        unmapped_hard,
+                    );
+                    if is_package_name(&dep.name) || (strict && !options.allow_unmapped) {
+                        alternatives.push(dep);
+                    }
+                }
+                if !alternatives.is_empty() {
+                    groups.push(DependencyGroup {
+                        alternatives,
+                        raw: name.to_string(),
+                    });
+                    continue;
+                }
+            }
             bail!(
                 "RPM `{field_name}` entry {name:?} is a rich/boolean dependency, \
                  which is not supported"
@@ -638,6 +671,27 @@ fn is_self_provide(field_name: &str, name: &str, metadata: &RpmMetadata) -> bool
 fn is_rich_dependency(name: &str) -> bool {
     let trimmed = name.trim_start();
     trimmed.starts_with('(') || trimmed.contains(" if ") || trimmed.contains(" unless ")
+}
+
+/// Parses a simple top-level RPM boolean OR expression such as `(glibc or musl)`
+/// into its alternative names. Returns `None` for nested or complex expressions
+/// (`if`, `unless`, `and`, version operators inside the expression).
+fn parse_simple_rich_or(expr: &str) -> Option<Vec<&str>> {
+    let inner = expr.trim().strip_prefix('(')?.strip_suffix(')')?.trim();
+    if inner.is_empty()
+        || inner.contains('(')
+        || inner.contains(')')
+        || inner.contains(" and ")
+        || inner.contains(" if ")
+        || inner.contains(" unless ")
+    {
+        return None;
+    }
+    let parts: Vec<&str> = inner.split(" or ").map(str::trim).collect();
+    if parts.len() < 2 || parts.iter().any(|p| p.is_empty() || p.contains(' ')) {
+        return None;
+    }
+    Some(parts)
 }
 
 /// Decodes RPM sense flags and version into an IR constraint.
@@ -875,9 +929,11 @@ mod tests {
         assert_eq!(map_rpm_architecture("aarch64").unwrap(), "aarch64");
         assert_eq!(map_rpm_architecture("i686").unwrap(), "i686");
         assert_eq!(map_rpm_architecture("i386").unwrap(), "i686");
+        assert_eq!(map_rpm_architecture("armv7hl").unwrap(), "armv7h");
+        assert_eq!(map_rpm_architecture("riscv64").unwrap(), "riscv64");
         assert_eq!(map_rpm_architecture("noarch").unwrap(), "any");
 
-        let err = map_rpm_architecture("riscv64").unwrap_err().to_string();
+        let err = map_rpm_architecture("sparc64").unwrap_err().to_string();
         assert!(err.contains("unsupported RPM architecture"), "{err}");
     }
 
@@ -1221,11 +1277,30 @@ mod tests {
     }
 
     #[test]
-    fn rejects_rich_dependencies() {
+    fn parses_simple_rich_or_and_rejects_complex_rich_dependencies() {
         let map = test_map();
         let mut metadata = sample_metadata();
         metadata.requires = vec![RpmRelation {
-            name: "(glibc or musl)".to_string(),
+            name: "(glibc or zlib-ng-compat)".to_string(),
+            flags: 0,
+            version: String::new(),
+        }];
+        let ir = translate_rpm(
+            &metadata,
+            sample_manifest(),
+            &map,
+            &TranslateOptions::default(),
+        )
+        .unwrap();
+        let alts: Vec<&str> = ir.relations.depends[0]
+            .alternatives
+            .iter()
+            .map(|a| a.name.as_str())
+            .collect();
+        assert_eq!(alts, vec!["libc6", "zlib1g"]);
+
+        metadata.requires = vec![RpmRelation {
+            name: "(glibc if bash)".to_string(),
             flags: 0,
             version: String::new(),
         }];
@@ -1238,14 +1313,13 @@ mod tests {
         .unwrap_err()
         .to_string();
         assert!(err.contains("rich/boolean dependency"), "{err}");
-        assert!(err.contains("(glibc or musl)"), "{err}");
     }
 
     #[test]
     fn rejects_unsupported_architecture_during_translation() {
         let map = test_map();
         let mut metadata = sample_metadata();
-        metadata.arch = "riscv64".to_string();
+        metadata.arch = "sparc64".to_string();
         let err = translate_rpm(
             &metadata,
             sample_manifest(),

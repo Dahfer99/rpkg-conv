@@ -149,7 +149,11 @@ pub fn translate_arch(
     let config_files: Vec<String> = pkginfo
         .backup
         .iter()
-        .map(|p| p.trim_start_matches('/').trim_start_matches("./").to_string())
+        .map(|p| {
+            p.trim_start_matches('/')
+                .trim_start_matches("./")
+                .to_string()
+        })
         .filter(|p| !p.is_empty())
         .collect();
 
@@ -401,10 +405,13 @@ pub fn parse_arch_version(raw: &str) -> Result<Version> {
 pub fn map_arch_architecture(arch: &str) -> Result<String> {
     match arch {
         // The IR uses Arch-style canonical names; the .deb writer maps these
-        // to Debian names (x86_64 -> amd64, any -> all, ...).
-        "x86_64" | "aarch64" | "i686" | "any" => Ok(arch.to_string()),
+        // to Debian names (x86_64 -> amd64, armv7h -> armhf, any -> all, ...).
+        "x86_64" | "aarch64" | "i686" | "armv7h" | "riscv64" | "any" => Ok(arch.to_string()),
         other => {
-            bail!("unsupported Arch architecture {other:?} (supported: x86_64, aarch64, i686, any)")
+            bail!(
+                "unsupported Arch architecture {other:?} \
+                 (supported: x86_64, aarch64, i686, armv7h, riscv64, any)"
+            )
         }
     }
 }
@@ -708,9 +715,11 @@ mod tests {
         assert_eq!(map_arch_architecture("x86_64").unwrap(), "x86_64");
         assert_eq!(map_arch_architecture("aarch64").unwrap(), "aarch64");
         assert_eq!(map_arch_architecture("i686").unwrap(), "i686");
+        assert_eq!(map_arch_architecture("armv7h").unwrap(), "armv7h");
+        assert_eq!(map_arch_architecture("riscv64").unwrap(), "riscv64");
         assert_eq!(map_arch_architecture("any").unwrap(), "any");
 
-        let err = map_arch_architecture("riscv64").unwrap_err().to_string();
+        let err = map_arch_architecture("sparc64").unwrap_err().to_string();
         assert!(err.contains("unsupported Arch architecture"), "{err}");
     }
 
@@ -926,7 +935,7 @@ mod tests {
     fn rejects_unsupported_architecture_during_translation() {
         let map = test_map();
         let mut info = sample_pkginfo();
-        info.arch = "riscv64".to_string();
+        info.arch = "sparc64".to_string();
         let err = translate_arch(
             &info,
             None,

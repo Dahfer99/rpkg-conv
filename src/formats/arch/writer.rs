@@ -198,12 +198,17 @@ fn build_config(
         depends.extend(format_relation_list(
             &ir.relations.pre_depends,
             "Pre-Depends",
+            &mut notes,
         )?);
     }
-    depends.extend(format_relation_list(&ir.relations.depends, "Depends")?);
-    let provides = format_relation_list(&ir.relations.provides, "Provides")?;
-    let conflicts = format_relation_list(&ir.relations.conflicts, "Conflicts")?;
-    let replaces = format_relation_list(&ir.relations.replaces, "Replaces")?;
+    depends.extend(format_relation_list(
+        &ir.relations.depends,
+        "Depends",
+        &mut notes,
+    )?);
+    let provides = format_relation_list(&ir.relations.provides, "Provides", &mut notes)?;
+    let conflicts = format_relation_list(&ir.relations.conflicts, "Conflicts", &mut notes)?;
+    let replaces = format_relation_list(&ir.relations.replaces, "Replaces", &mut notes)?;
 
     // Arch has no separate Breaks field; report them as dropped.
     for group in &ir.relations.breaks {
@@ -375,30 +380,40 @@ fn set_script_slot(slot: &mut Option<String>, event_name: &str, path: String) ->
 }
 
 /// Formats a list of relationship groups (commas in Debian) for nFPM.
-fn format_relation_list(groups: &[DependencyGroup], field_name: &str) -> Result<Vec<String>> {
+fn format_relation_list(
+    groups: &[DependencyGroup],
+    field_name: &str,
+    notes: &mut Vec<String>,
+) -> Result<Vec<String>> {
     let mut out = Vec::with_capacity(groups.len());
     for group in groups {
-        out.push(format_relation_group(group, field_name)?);
+        out.push(format_relation_group(group, field_name, notes)?);
     }
     Ok(out)
 }
 
-/// Formats one dependency group. Arch/pacman cannot express `a | b`
-/// alternatives, so a multi-alternative group is a clear error instead of a
-/// silent guess.
-fn format_relation_group(group: &DependencyGroup, field_name: &str) -> Result<String> {
-    if group.alternatives.len() != 1 {
-        let mapped: Vec<String> = group
-            .alternatives
-            .iter()
-            .map(|alternative| alternative.name.clone())
-            .collect();
+/// Formats one dependency group. Arch/pacman has no OR syntax, so if a group
+/// has multiple alternatives, select the first and record the dropped choices.
+fn format_relation_group(
+    group: &DependencyGroup,
+    field_name: &str,
+    notes: &mut Vec<String>,
+) -> Result<String> {
+    if group.alternatives.is_empty() {
         bail!(
-            "Arch {field_name} cannot express dependency alternatives: source {:?} mapped to {:?}; \
-             resolve the alternative manually before converting",
-            group.raw,
-            mapped.join(" | ")
+            "Arch {field_name} group {:?} has no alternatives",
+            group.raw
         );
+    }
+    if group.alternatives.len() > 1 {
+        let chosen = &group.alternatives[0].name;
+        let all: Vec<&str> = group.alternatives.iter().map(|a| a.name.as_str()).collect();
+        notes.push(format!(
+            "alternative {field_name} {:?} reduced to {chosen:?} (from {}); \
+             Arch pacman has no OR dependency syntax",
+            group.raw,
+            all.join(" | ")
+        ));
     }
     format_dependency(&group.alternatives[0])
         .with_context(|| format!("cannot format {field_name} entry {:?}", group.raw))
@@ -672,7 +687,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_dependency_alternatives() {
+    fn reduces_dependency_alternatives_to_first_with_note() {
         let group = DependencyGroup {
             alternatives: vec![
                 Dependency {
@@ -688,12 +703,14 @@ mod tests {
             ],
             raw: "libgtk-3-0 | libgtk-4-1".to_string(),
         };
-        let err = format_relation_group(&group, "Depends")
-            .unwrap_err()
-            .to_string();
+        let mut notes = Vec::new();
+        let formatted = format_relation_group(&group, "Depends", &mut notes).unwrap();
+        assert_eq!(formatted, "gtk3");
         assert!(
-            err.contains("cannot express dependency alternatives"),
-            "{err}"
+            notes
+                .iter()
+                .any(|n| n.contains("reduced to \"gtk3\"") && n.contains("gtk3 | gtk4")),
+            "{notes:?}"
         );
     }
 

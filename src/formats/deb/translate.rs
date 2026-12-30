@@ -324,10 +324,12 @@ pub fn map_debian_architecture(arch: &str) -> Result<String> {
         "amd64" => "x86_64",
         "arm64" => "aarch64",
         "i386" => "i686",
+        "armhf" => "armv7h",
+        "riscv64" => "riscv64",
         "all" => "any",
         other => bail!(
             "unsupported Debian architecture {other:?} \
-             (supported: amd64, arm64, i386, all)"
+             (supported: amd64, arm64, i386, armhf, riscv64, all)"
         ),
     };
     Ok(mapped.to_string())

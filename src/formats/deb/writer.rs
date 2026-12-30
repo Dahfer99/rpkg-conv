@@ -54,8 +54,13 @@ fn build_deb_bytes(ir: &PackageIR, rootfs: &Path) -> Result<Vec<u8>> {
     config_files.sort();
     config_files.dedup();
     let md5sums = build_md5sums(ir, rootfs)?;
-    let control_tar =
-        build_control_tar(package_mtime(ir), &control, &scripts, &config_files, &md5sums)?;
+    let control_tar = build_control_tar(
+        package_mtime(ir),
+        &control,
+        &scripts,
+        &config_files,
+        &md5sums,
+    )?;
     let data_tar = build_data_tar(ir, rootfs)?;
 
     let control_gz = gzip_bytes(&control_tar).context("failed to gzip control tarball")?;
@@ -295,10 +300,12 @@ fn map_ir_architecture_to_deb(arch: &str) -> Result<String> {
         "x86_64" => "amd64",
         "aarch64" => "arm64",
         "i686" => "i386",
+        "armv7h" => "armhf",
+        "riscv64" => "riscv64",
         "any" => "all",
         other => bail!(
             "unsupported architecture {other:?} for .deb target \
-             (supported: x86_64, aarch64, i686, any)"
+             (supported: x86_64, aarch64, i686, armv7h, riscv64, any)"
         ),
     };
     Ok(mapped.to_string())
@@ -402,8 +409,9 @@ fn build_md5sums(ir: &PackageIR, rootfs: &Path) -> Result<String> {
             continue;
         }
         let path = rootfs.join(&entry.path);
-        let bytes = fs::read(&path)
-            .with_context(|| format!("failed to read rootfs file {} for md5sums", path.display()))?;
+        let bytes = fs::read(&path).with_context(|| {
+            format!("failed to read rootfs file {} for md5sums", path.display())
+        })?;
         let digest = md5_hex(&bytes);
         out.push_str(&format!("{digest}  {}\n", entry.path));
     }
@@ -438,8 +446,9 @@ fn md5_hex(input: &[u8]) -> String {
     }
     data.extend_from_slice(&bit_len.to_le_bytes());
 
-    let (mut a0, mut b0, mut c0, mut d0) = (0x67452301u32, 0xefcdab89u32, 0x98badcfeu32, 0x10325476u32);
-    for chunk in data.chunks_exact(64) {
+    let (mut a0, mut b0, mut c0, mut d0) =
+        (0x67452301u32, 0xefcdab89u32, 0x98badcfeu32, 0x10325476u32);
+    for chunk in data.as_chunks::<64>().0 {
         let mut m = [0u32; 16];
         for (i, word) in m.iter_mut().enumerate() {
             *word = u32::from_le_bytes(chunk[i * 4..i * 4 + 4].try_into().unwrap());
@@ -804,8 +813,10 @@ mod tests {
         assert_eq!(map_ir_architecture_to_deb("x86_64").unwrap(), "amd64");
         assert_eq!(map_ir_architecture_to_deb("aarch64").unwrap(), "arm64");
         assert_eq!(map_ir_architecture_to_deb("i686").unwrap(), "i386");
+        assert_eq!(map_ir_architecture_to_deb("armv7h").unwrap(), "armhf");
+        assert_eq!(map_ir_architecture_to_deb("riscv64").unwrap(), "riscv64");
         assert_eq!(map_ir_architecture_to_deb("any").unwrap(), "all");
-        let err = map_ir_architecture_to_deb("riscv64")
+        let err = map_ir_architecture_to_deb("sparc64")
             .unwrap_err()
             .to_string();
         assert!(err.contains("unsupported architecture"), "{err}");
@@ -1043,7 +1054,7 @@ mod tests {
         assert!(control.scripts.postrm.unwrap().contains("echo post_rm:$1"));
 
         let mut ir = sample_ir();
-        ir.architecture = "riscv64".to_string();
+        ir.architecture = "sparc64".to_string();
         let err = build_deb_bytes(&ir, &rootfs).unwrap_err().to_string();
         assert!(err.contains("cannot translate IR architecture"), "{err}");
     }
