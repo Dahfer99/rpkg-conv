@@ -229,6 +229,11 @@ fn build_config(
         ));
     }
 
+    let config_set: std::collections::BTreeSet<&str> = ir
+        .config_files
+        .iter()
+        .map(|p| p.trim_start_matches('/').trim_start_matches("./"))
+        .collect();
     let mut contents = Vec::with_capacity(ir.files.len());
     for entry in &ir.files {
         // Fedora's `filesystem` package owns these; claiming them too can make
@@ -236,7 +241,12 @@ fn build_config(
         if entry.kind == EntryKind::Directory && is_system_dir(&entry.path) {
             continue;
         }
-        contents.push(make_content(entry, rootfs, &mut notes)?);
+        contents.push(make_content(
+            entry,
+            rootfs,
+            config_set.contains(entry.path.as_str()),
+            &mut notes,
+        )?);
     }
 
     let scripts = write_rpm_scripts(ir, work_dir, &mut notes)?;
@@ -547,6 +557,7 @@ fn format_dependency(dependency: &Dependency) -> Result<String> {
 fn make_content(
     entry: &ManifestEntry,
     rootfs: &Path,
+    is_config: bool,
     notes: &mut Vec<String>,
 ) -> Result<NfpmContent> {
     let dst = format!("/{}", entry.path);
@@ -561,7 +572,7 @@ fn make_content(
             Ok(NfpmContent {
                 src: Some(src),
                 dst,
-                kind: None,
+                kind: is_config.then_some("config|noreplace"),
                 file_info: Some(make_file_info(entry)),
             })
         }
@@ -731,6 +742,7 @@ mod tests {
                 ..PackageRelations::default()
             },
             scripts: Vec::new(),
+            config_files: Vec::new(),
             files: vec![
                 ManifestEntry {
                     path: "usr/bin/hello".to_string(),

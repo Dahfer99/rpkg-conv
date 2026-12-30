@@ -38,7 +38,16 @@ pub fn write_deb_package(ir: &PackageIR, rootfs: &Path, output: &Path) -> Result
 fn build_deb_bytes(ir: &PackageIR, rootfs: &Path) -> Result<Vec<u8>> {
     let control = build_control_file(ir)?;
     let scripts = build_maintainer_scripts(ir)?;
-    let control_tar = build_control_tar(package_mtime(ir), &control, &scripts)?;
+    let mut config_files = Vec::new();
+    for path in &ir.config_files {
+        let normalized = path.trim_start_matches('/').trim_start_matches("./");
+        if !normalized.is_empty() {
+            config_files.push(format!("/{normalized}"));
+        }
+    }
+    config_files.sort();
+    config_files.dedup();
+    let control_tar = build_control_tar(package_mtime(ir), &control, &scripts, &config_files)?;
     let data_tar = build_data_tar(ir, rootfs)?;
 
     let control_gz = gzip_bytes(&control_tar).context("failed to gzip control tarball")?;
@@ -339,14 +348,20 @@ fn package_mtime(ir: &PackageIR) -> u64 {
     ir.files.iter().map(|entry| entry.mtime).max().unwrap_or(0)
 }
 
-/// Builds `control.tar` containing `control` and optional maintainer scripts.
+/// Builds `control.tar` containing `control`, optional maintainer scripts, and
+/// optional `conffiles`.
 fn build_control_tar(
     mtime: u64,
     control: &str,
     scripts: &[(&'static str, String)],
+    config_files: &[String],
 ) -> Result<Vec<u8>> {
     let mut builder = tar::Builder::new(Vec::new());
     append_control_entry(&mut builder, "control", control.as_bytes(), 0o644, mtime)?;
+    if !config_files.is_empty() {
+        let body = format!("{}\n", config_files.join("\n"));
+        append_control_entry(&mut builder, "conffiles", body.as_bytes(), 0o644, mtime)?;
+    }
     for (name, body) in scripts {
         append_control_entry(&mut builder, name, body.as_bytes(), 0o755, mtime)?;
     }
@@ -601,6 +616,7 @@ mod tests {
                 ..PackageRelations::default()
             },
             scripts: Vec::new(),
+            config_files: Vec::new(),
             files: vec![
                 ManifestEntry {
                     path: "usr/bin/hello".to_string(),

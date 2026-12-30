@@ -200,6 +200,7 @@ pub fn translate_rpm(
         relations,
         scripts,
         files: manifest,
+        config_files: metadata.config_files.clone(),
         report,
     })
 }

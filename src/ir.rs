@@ -37,6 +37,9 @@ pub struct PackageIR {
     pub scripts: Vec<LifecycleScript>,
     /// File manifest of the unpacked payload.
     pub files: Vec<ManifestEntry>,
+    /// Normalized relative paths of configuration files (`conffiles` / `backup` / `%config`).
+    #[serde(default)]
+    pub config_files: Vec<String>,
     /// Warnings, dropped data, and dependency mappings from conversion.
     pub report: ConversionReport,
 }

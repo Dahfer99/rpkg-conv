@@ -82,6 +82,8 @@ pub struct DebControl {
     pub replaces: Option<String>,
     /// Maintainer scripts shipped in the control tarball.
     pub scripts: DebScripts,
+    /// Normalized relative paths listed in `conffiles` (no leading `/`).
+    pub conffiles: Vec<String>,
 }
 
 /// Reads the uncompressed `control.tar` bytes and extracts metadata plus
@@ -91,6 +93,7 @@ pub fn parse_control_tar(control_tar: &[u8]) -> Result<DebControl> {
 
     let mut control_text: Option<String> = None;
     let mut scripts = DebScripts::default();
+    let mut conffiles: Vec<String> = Vec::new();
 
     // Walk every entry in the control tarball.
     for entry_result in archive
@@ -144,7 +147,26 @@ pub fn parse_control_tar(control_tar: &[u8]) -> Result<DebControl> {
                     bail!("control tarball contains duplicate `{name}` maintainer script");
                 }
             }
-            // Other metadata files (md5sums, conffiles, ...) are ignored for now.
+            "conffiles" => {
+                if !entry.header().entry_type().is_file() {
+                    bail!("control `conffiles` entry is not a regular file");
+                }
+                let mut text = String::new();
+                entry
+                    .read_to_string(&mut text)
+                    .context("`conffiles` file is not valid UTF-8")?;
+                for raw_line in text.lines() {
+                    let line = raw_line.trim();
+                    if line.is_empty() {
+                        continue;
+                    }
+                    let normalized = line.trim_start_matches('/').trim_start_matches("./");
+                    if !normalized.is_empty() {
+                        conffiles.push(normalized.to_string());
+                    }
+                }
+            }
+            // Other metadata files (md5sums, triggers, ...) are ignored for now.
             _ => {}
         }
     }
@@ -152,6 +174,7 @@ pub fn parse_control_tar(control_tar: &[u8]) -> Result<DebControl> {
     let control_text = control_text.context("control tarball has no `control` file")?;
     let mut control = parse_control(&control_text)?;
     control.scripts = scripts;
+    control.conffiles = conffiles;
     Ok(control)
 }
 
@@ -248,9 +271,10 @@ pub fn parse_control(text: &str) -> Result<DebControl> {
         breaks: take("breaks"),
         provides: take("provides"),
         replaces: take("replaces"),
-        // `parse_control` only reads the deb822 text; scripts are added by
-        // `parse_control_tar` from other tarball entries.
+        // `parse_control` only reads the deb822 text; scripts and conffiles
+        // are added by `parse_control_tar` from other tarball entries.
         scripts: DebScripts::default(),
+        conffiles: Vec::new(),
     })
 }
 

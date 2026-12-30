@@ -194,6 +194,7 @@ pub fn translate_deb(
         relations,
         scripts,
         files: manifest,
+        config_files: control.conffiles.clone(),
         report,
     })
 }
@@ -874,6 +875,7 @@ mod tests {
             provides: None,
             replaces: None,
             scripts: DebScripts::default(),
+            conffiles: Vec::new(),
         }
     }
 

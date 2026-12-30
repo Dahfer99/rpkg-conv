@@ -151,12 +151,12 @@ pub fn translate_arch(
             pkginfo.checkdepends.join(", ")
         ));
     }
-    if !pkginfo.backup.is_empty() {
-        dropped.push(format!(
-            "backup: {} (Debian conffiles metadata not generated yet)",
-            pkginfo.backup.join(", ")
-        ));
-    }
+    let config_files: Vec<String> = pkginfo
+        .backup
+        .iter()
+        .map(|p| p.trim_start_matches('/').trim_start_matches("./").to_string())
+        .filter(|p| !p.is_empty())
+        .collect();
 
     let scripts = match install_script {
         Some(body) => translate_arch_install_script(body, &mut warnings),
@@ -185,6 +185,7 @@ pub fn translate_arch(
         relations,
         scripts,
         files: manifest,
+        config_files,
         report,
     })
 }
@@ -909,7 +910,8 @@ mod tests {
                 .iter()
                 .any(|w| w.contains("libunknown") && w.contains("optdepend"))
         );
-        for prefix in ["License:", "makedepend:", "checkdepend:", "backup:"] {
+        assert_eq!(ir.config_files, vec!["etc/hello.conf"]);
+        for prefix in ["License:", "makedepend:", "checkdepend:"] {
             assert!(
                 ir.report.dropped.iter().any(|d| d.starts_with(prefix)),
                 "missing dropped entry {prefix:?} in {:?}",

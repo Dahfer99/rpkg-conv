@@ -100,6 +100,8 @@ pub struct RpmMetadata {
     pub suggests: Vec<RpmRelation>,
     /// Standard lifecycle scriptlets (`%pre`, `%post`, `%preun`, `%postun`).
     pub scripts: RpmScripts,
+    /// Normalized relative paths marked `%config` in the RPM header.
+    pub config_files: Vec<String>,
     /// Per-file header metadata that conversion cannot preserve.
     pub unpreserved: Vec<String>,
 }
@@ -207,9 +209,12 @@ pub fn parse_rpm_json(json: &str) -> Result<RpmMetadata> {
         postun_prog: optional_string(object, "Postunprog"),
     };
 
+    let (unpreserved, config_files) = unpreserved_file_metadata(object)?;
+
     Ok(RpmMetadata {
         scripts,
-        unpreserved: unpreserved_file_metadata(object)?,
+        config_files,
+        unpreserved,
         name,
         epoch: optional_u32(object, "Epoch")?,
         version,
@@ -266,9 +271,11 @@ pub fn parse_rpm_json(json: &str) -> Result<RpmMetadata> {
     })
 }
 
-/// Lists per-file attributes that live only in the RPM header, so they would
-/// otherwise disappear without a trace.
-fn unpreserved_file_metadata(object: &serde_json::Map<String, Value>) -> Result<Vec<String>> {
+/// Lists per-file attributes that live only in the RPM header, plus normalized
+/// `%config` file paths that can be preserved across formats.
+fn unpreserved_file_metadata(
+    object: &serde_json::Map<String, Value>,
+) -> Result<(Vec<String>, Vec<String>)> {
     const CONFIG: u32 = 1 << 0;
     const GHOST: u32 = 1 << 6;
 
@@ -282,6 +289,7 @@ fn unpreserved_file_metadata(object: &serde_json::Map<String, Value>) -> Result<
     let caps = string_list(object, "Filecaps");
 
     let mut notes = Vec::new();
+    let mut config_files = Vec::new();
     for (i, base) in string_list(object, "Basenames").iter().enumerate() {
         let dir = indexes
             .get(i)
@@ -294,9 +302,10 @@ fn unpreserved_file_metadata(object: &serde_json::Map<String, Value>) -> Result<
             continue;
         }
         if flag & CONFIG != 0 {
-            notes.push(format!(
-                "{path}: %config flag (upgrades may overwrite local edits)"
-            ));
+            let rel = path.trim_start_matches('/').trim_start_matches("./");
+            if !rel.is_empty() {
+                config_files.push(rel.to_string());
+            }
         }
         let user = users.get(i).map_or("root", String::as_str);
         let group = groups.get(i).map_or("root", String::as_str);
@@ -315,7 +324,7 @@ fn unpreserved_file_metadata(object: &serde_json::Map<String, Value>) -> Result<
             notes.push(format!("{path}: file capability {cap}"));
         }
     }
-    Ok(notes)
+    Ok((notes, config_files))
 }
 
 /// Unsupported RPM scriptlet/trigger tags (normalized to lowercase ASCII
@@ -594,8 +603,9 @@ mod tests {
             "Fileusername": ["root", "daemon"], "Filegroupname": ["root", "daemon"],
             "Filecaps": ["", "cap_net_raw=ep"]
         }"#;
-        let notes = parse_rpm_json(json).unwrap().unpreserved.join("\n");
-        assert!(notes.contains("/etc/own.conf: %config"), "{notes}");
+        let metadata = parse_rpm_json(json).unwrap();
+        let notes = metadata.unpreserved.join("\n");
+        assert_eq!(metadata.config_files, vec!["etc/own.conf"]);
         assert!(
             notes.contains("/usr/bin/own: ownership daemon:daemon"),
             "{notes}"
